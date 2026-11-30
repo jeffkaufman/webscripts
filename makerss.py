@@ -520,7 +520,7 @@ class Post:
         div.append(iframe)
 
     no_tags_no_ws = re.sub('<[^>]*>', '',
-                           re.sub('\s+',' ',
+                           re.sub(r'\s+',' ',
                                   re.sub('<style>[^<]*</style>', '',
                                          self.bare_html(element)))).strip()
 
