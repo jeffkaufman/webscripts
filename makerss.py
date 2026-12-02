@@ -405,6 +405,14 @@ class Post:
       href = href.replace("/p/", "")
       assert "/" not in href
 
+      # Skip the link in the auto-generated "<i>Claude estimates it
+      # contributed ...</i>" authorship note; it's boilerplate, not a
+      # real reference.
+      parent = a_link.getparent()
+      if (parent is not None and parent.tag == "i" and
+          "".join(parent.itertext()).strip().startswith("Claude estimates")):
+        continue
+
       if self.published:
         followups[href].add((self.slug, self.name, self.title))
 
