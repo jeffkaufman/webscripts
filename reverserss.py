@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 FEED_POSTS = 5
 import re
-import os
 
 def back_from(post_number):
     return "back_from_%s.rss" % post_number
@@ -31,25 +30,6 @@ def write_post(posts, post_number, header, footer):
         outf.write(header)
         outf.writelines(posts_for(posts, post_number))
         outf.write(footer)
-
-def post_slug(post):
-    try:
-        slug, = re.findall("<link>.*/p/([^<]+)</link>", post)
-    except Exception:
-        print(repr(post))
-        raise
-    return slug
-
-def edit_in_reverse_rss_link(post_number, current_number, post_slug):
-    n = int(max(0, current_number - .5*(current_number-post_number)))
-
-    fname = "/home/jefftk/jtk/p/%s.html" % post_slug
-    with open(fname) as inf:
-        post = "".join(inf.readlines())
-    post = post.replace("__REVERSE_RSS__",
-                        "http://www.jefftk.com/news/back_from_%s.rss" % n)
-    with open(fname, "w") as outf:
-        outf.write(post)
 
 def cateogrize_header(header, category, full):
     header = header.replace(
@@ -121,25 +101,11 @@ def start():
 
     posts.reverse()
 
+    # makerss.py links each post to its back_from_N.rss: see
+    # reverse_rss_links_by_slug there, which needs to number posts the same
+    # way we do here.
     for post_number in range(len(posts)):
         write_post(posts, post_number, "".join(header), "".join(footer))
-
-    for post_number, post in enumerate(posts):
-        edit_in_reverse_rss_link(post_number, len(posts)-1, post_slug(post))
-
-    def replace_in_file(fname_long):
-        if fname_long.endswith(".html") and os.path.isfile(fname_long):
-            with open(fname_long) as inf:
-                contents = inf.read()
-            contents = contents.replace("__REVERSE_RSS__",
-                                        "/news/2013-02-08")
-            with open(fname_long, "w") as outf:
-                outf.write(contents)
-
-    for fname in os.listdir("/home/jefftk/jtk/p/"):
-        replace_in_file("/home/jefftk/jtk/p/%s" % fname)
-    for fname in os.listdir("/home/jefftk/jtk/news/"):
-        replace_in_file("/home/jefftk/jtk/news/%s" % fname)
 
 if __name__ == "__main__":
     start()

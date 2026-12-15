@@ -35,26 +35,83 @@ I find this elisp useful:
 """
 
 import sys, os, re, random, shutil, stat, subprocess
+import functools, hashlib
 from lxml import etree
 import lxml.html
 from copy import deepcopy
 from collections import defaultdict
 import json
 import urllib.parse
-import markdownify
 
 SHOW_ADS=False
-WRITE_BEST_POSTS_MARKDOWN = True
 
 def relative_to_absolute(pathname):
   return os.path.join(os.path.dirname(__file__), pathname)
 
+@functools.lru_cache(maxsize=None)
 def load_snippet(snippet_name):
-  return open(relative_to_absolute(
-    os.path.join("snippets", snippet_name))).read().strip()
+  with open(relative_to_absolute(
+      os.path.join("snippets", snippet_name))) as inf:
+    return inf.read().strip()
 
 def load_html_js_snippet(snippet_name):
   return '<script nonce="{{NONCE}}" type="text/javascript">%s</script>' % load_snippet(snippet_name)
+
+# Regenerable caches, so we don't have to redo slow work for posts and
+# images that haven't changed.  Safe to delete.
+CACHE_DIR = os.path.expanduser("~/.cache/makerss")
+
+# Placeholder in generated pages for the "reverse rss" link.
+REVERSE_RSS_TOKEN = "__REVERSE_RSS__"
+# Where the reverse rss link goes on pages that aren't published posts.
+REVERSE_RSS_DEFAULT = "/news/2013-02-08"
+
+class JsonCache:
+  """A dict persisted as json in CACHE_DIR, only rewritten if modified."""
+  def __init__(self, leaf):
+    self.leaf = leaf
+    self.data = None
+    self.dirty = False
+
+  def fname(self):
+    return os.path.join(CACHE_DIR, self.leaf)
+
+  def load(self):
+    if self.data is None:
+      try:
+        with open(self.fname()) as inf:
+          self.data = json.load(inf)
+      except (FileNotFoundError, ValueError):
+        self.data = {}
+    return self.data
+
+  def get(self, key):
+    return self.load().get(key)
+
+  def set(self, key, value):
+    self.load()[key] = value
+    self.dirty = True
+
+  def remove(self):
+    try:
+      os.unlink(self.fname())
+    except FileNotFoundError:
+      pass
+
+  def save(self):
+    if not self.dirty:
+      return
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    tmp_fname = "%s.tmp-%s" % (self.fname(), os.getpid())
+    with open(tmp_fname, "w") as outf:
+      json.dump(self.data, outf)
+    os.rename(tmp_fname, self.fname())
+    self.dirty = False
+
+dimensions_cache = JsonCache("dimensions.json")
+# slug -> [html_key, name, reverse rss link] for each post as of the last
+# time we ran, so we can tell which posts need regenerating.
+posts_manifest = JsonCache("posts.json")
 
 dated_comment_services = defaultdict(list)
 all_fetchable_comments = []
@@ -118,6 +175,9 @@ config = Configuration()
 INTROS = json.load(open(relative_to_absolute("intros.json")))
 
 BEST_POSTS = json.load(open(relative_to_absolute("best_posts.json")))
+BEST_POST_SLUGS = [slug for (slug, _, _) in BEST_POSTS]
+BEST_POST_WEIGHTS = [weight for (_, _, weight) in BEST_POSTS]
+BEST_POSTS_JSON = json.dumps(BEST_POSTS)
 
 SNIPPETS = {
   'rss_header': '''\
@@ -180,17 +240,52 @@ def title_to_encoded(s):
   s = s.replace("/", "-")
   return s
 
+# directory -> set of the names in it
+directory_listings = {}
+
+def exists(fname):
+  """Like os.path.exists, but with one listdir per directory.
+
+  We check for thousands of images and image variants on every run, nearly
+  all of them in a handful of directories, and listing those directories
+  is much faster than stat-ing each file.  Only use this for files that
+  aren't created or deleted while we're running, or which go through
+  note_created.
+  """
+  directory, leaf = os.path.split(fname)
+  if directory not in directory_listings:
+    try:
+      directory_listings[directory] = set(os.listdir(directory))
+    except (FileNotFoundError, NotADirectoryError):
+      directory_listings[directory] = set()
+  return leaf in directory_listings[directory]
+
+def note_created(fname):
+  directory, leaf = os.path.split(fname)
+  if directory in directory_listings:
+    directory_listings[directory].add(leaf)
+
 def dimensions(link_ondisk):
+  # The source of truth is a FILENAME.dimensions file next to each image,
+  # but reading thousands of tiny files is slow, so we keep a copy of all
+  # of them in dimensions_cache.  To make us re-measure an image, delete
+  # its .dimensions file.
   link_ondisk_dims = '%s.dimensions' % link_ondisk
   dims = None
-  if os.path.exists(link_ondisk_dims):
-    with open(link_ondisk_dims) as inf:
-      dims = inf.read().strip()
+  if exists(link_ondisk_dims):
+    dims = dimensions_cache.get(link_ondisk)
+    if not dims:
+      with open(link_ondisk_dims) as inf:
+        dims = inf.read().strip()
+      if dims:
+        dimensions_cache.set(link_ondisk, dims)
   if not dims:
     identify_output = subprocess.check_output(['identify', link_ondisk])
     dims = identify_output.split()[2].decode('utf-8')
     with open(link_ondisk_dims, 'w') as outf:
       outf.write(dims)
+    note_created(link_ondisk_dims)
+    dimensions_cache.set(link_ondisk, dims)
   width, height = dims.split('x')
   return int(width), int(height)
 
@@ -447,7 +542,7 @@ class Post:
                 if fname.endswith(suffix):
                   newsrc = '%s-%s.%s' % (fname[:-len(suffix)], sizing, ext)
               newsrc_ondisk = config.full_filename(newsrc)
-              if os.path.exists(newsrc_ondisk):
+              if exists(newsrc_ondisk):
                 newwidth, _ = dimensions(newsrc_ondisk)
                 srcsets.append('%s %sw' % (newsrc, newwidth))
             if srcsets:
@@ -458,6 +553,51 @@ class Post:
 
   def link(self):
     return os.path.join(config.posts, self.name)
+
+  def best_posts(self):
+    """Weighted random selection of posts to recommend.
+
+    Seeded on this post's url and the best posts list, so that a post's
+    recommendations only change when the list does.  Otherwise every post
+    would be different every time we ran, and we couldn't skip regenerating
+    unchanged posts.
+    """
+    rng = random.Random("%s\n%s" % (self.link(), BEST_POSTS_JSON))
+    best_post_slugs = []
+    while len(best_post_slugs) < 5:
+      slug, = rng.choices(
+        population=BEST_POST_SLUGS, weights=BEST_POST_WEIGHTS, k=1)
+      if slug not in best_post_slugs:
+        best_post_slugs.append(slug)
+
+    return [self.posts_by_slug[slug] for slug in best_post_slugs]
+
+  def html_key(self, global_key):
+    """Hash of everything that goes into html().
+
+    If this is the same as last time then html() would be too.  When
+    changing html() to depend on something new, include it here.  (Changes
+    to this file and the snippets are already covered by global_html_key.)
+    """
+    def link_and_title(post):
+      if not post:
+        return None
+      return [post.link(), post.title]
+
+    return hashlib.sha256(json.dumps([
+      global_key,
+      self.slug,
+      self.date,
+      self.title,
+      self.published,
+      self.tags,
+      self.services,
+      sorted(followups[self.name]),
+      link_and_title(self.newer_post),
+      link_and_title(self.older_post),
+      [link_and_title(post) for post in self.best_posts()],
+      etree.tostring(self.element, method='html').decode('utf-8'),
+    ]).encode('utf-8')).hexdigest()
 
   def bare_html(self, element):
     # don't include the wrapping div
@@ -573,15 +713,15 @@ class Post:
 
     body = etree.Element('body')
 
-    head.append(parse(load_html_js_snippet('google_analytics.js')))
+    head.append(parse_constant(load_html_js_snippet('google_analytics.js')))
 
-    head.append(parse(load_html_js_snippet('hover_preview.js')))
+    head.append(parse_constant(load_html_js_snippet('hover_preview.js')))
 
-    head.append(parse('<style>%s</style>' % load_snippet('post.css')))
+    head.append(parse_constant('<style>%s</style>' % load_snippet('post.css')))
 
     wrapper = etree.Element('div', id='wrapper')
 
-    wrapper.append(parse(links_partial()))
+    wrapper.append(parse_constant(links_partial()))
     wrapper.append(etree.Element('hr'))
 
     content = etree.Element('div')
@@ -646,32 +786,29 @@ class Post:
       newer_section, older_section)))
 
     if self.services:
-      for _, service_abbr, _, service_tag in self.services:
-        all_fetchable_comments.append((self.slug, "%s/%s" % (
-          service_abbr, service_tag)))
-
       content.append(parse('<p>Comment via: %s</p>\n' % (
         ', '.join('<a href="%s">%s</a>' % (service_link, service_name)
                   for service_name, _, service_link, _ in self.services))))
-      content.append(parse('''\
+      # The comment script is large and identical on every post, so parse
+      # it once and then fill in the per-post script.
+      comments = parse_constant('''\
 <div id="comments">
 %s
 <script nonce="{{NONCE}}" type="text/javascript">
-%s
 </script>
-</div>''' % (
-  load_html_js_snippet('comment_script.js'),
-  '\n'.join(
-    "pullComments('/wsgi/json-comments/%s/%s', '%s');\n" % (
-      service_abbr, service_tag, service_name)
-    for service_name, service_abbr, service_link, service_tag
-    in self.services))))
+</div>''' % load_html_js_snippet('comment_script.js'))
+      comments[-1].text = '\n%s\n' % '\n'.join(
+        "pullComments('/wsgi/json-comments/%s/%s', '%s');\n" % (
+          service_abbr, service_tag, service_name)
+        for service_name, service_abbr, service_link, service_tag
+        in self.services)
+      content.append(comments)
 
     wrapper.append(content)
 
     wrapper.append(self.openring)
 
-    wrapper.append(parse('<p>'))
+    wrapper.append(parse_constant('<p>'))
 
     if SHOW_ADS:
       wrapper.append(parse('''\
@@ -684,16 +821,7 @@ class Post:
 </div>
 '''))
 
-    best_post_slugs = []
-    while len(best_post_slugs) < 5:
-      slug, = random.choices(
-        population=([slug for (slug, _, _) in BEST_POSTS]),
-        weights=([weight for (_, _, weight) in BEST_POSTS]),
-        k=1)
-      if slug not in best_post_slugs:
-        best_post_slugs.append(slug)
-
-    best_posts = [self.posts_by_slug[slug] for slug in best_post_slugs]
+    best_posts = self.best_posts()
 
     best_posts_html = '<p><b>More Posts</b></p><ul>%s</ul>' % (
       ''.join('<li><p><a href="%s">%s</a></p></li>' % (
@@ -712,7 +840,7 @@ class Post:
 
 
     wrapper.append(etree.Element('hr'))
-    wrapper.append(parse(links_partial()))
+    wrapper.append(parse_constant(links_partial()))
 
     body.append(wrapper)
 
@@ -753,12 +881,6 @@ class Post:
       element, method='html', pretty_print=True).decode(
         'utf-8').replace(config.break_token, '')
 
-  def markdown(self):
-    return "# %s\nJeff Kaufman, %s\n\n%s\n" % (
-      self.title,
-      self.date,
-      markdownify.markdownify(self.bare_html(self.element)))
-
   def rss(self):
     element = deepcopy(self.element)
     if self.services:
@@ -798,6 +920,14 @@ def parse(s):
   except:
     print(s)
     raise
+
+@functools.lru_cache(maxsize=None)
+def parse_constant_(s):
+  return parse(s)
+
+def parse_constant(s):
+  """Like parse, but faster for strings we parse over and over."""
+  return deepcopy(parse_constant_(s))
 
 def replace_xmp(s):
   return re.sub(
@@ -903,16 +1033,7 @@ def parsePosts():
       prev_prev = prev
       prev = element
 
-  if WRITE_BEST_POSTS_MARKDOWN:
-    with open(config.full_filename("bestposts-subset.md"), "w") as outf:
-      for slug, title, weight in sorted(BEST_POSTS):
-        if ((slug > "2024-01-01" and weight >= 2.0) or
-            (slug > "2023-01-01" and weight >= 3.0) or
-            (weight >= 10.0)):
-          outf.write(posts_by_slug[slug].markdown())
-    with open(config.full_filename("bestposts.md"), "w") as outf:
-      for slug, title, weight in sorted(BEST_POSTS):
-        outf.write(posts_by_slug[slug].markdown())
+  dimensions_cache.save()
 
   # Now that we've loaded all the posts, update links to use pretty
   # names and not slugs.
@@ -940,11 +1061,78 @@ def links_partial():
   <li><a href="/" rel="author">Jeff Kaufman</a></li>
   <li><a href="/p/index">Posts</a></li>
   <li><a href="/news.rss">RSS</a></li>
-  <li><a href="__REVERSE_RSS__">&#9666;&#9666;RSS</a></li>
+  <li><a href="%s">&#9666;&#9666;RSS</a></li>
   <li><a href="/contact">Contact</a></li>
 </ul>
 </div>
-'''
+''' % REVERSE_RSS_TOKEN
+
+def reverse_rss_links_by_slug(posts):
+  """Figure out which reverse rss feed each published post should link to.
+
+  reverserss.py writes a news/back_from_N.rss for each published post,
+  where N counts up from 0 for the oldest post.  Each post links to the
+  feed that starts halfway between it and the newest post.
+  """
+  published_slugs = sorted(post.slug for post in posts if post.published)
+  current_number = len(published_slugs) - 1
+  reverse_rss_links = {}
+  for post_number, slug in enumerate(published_slugs):
+    n = int(max(0, current_number - .5*(current_number - post_number)))
+    reverse_rss_links[slug] = (
+      "http://www.jefftk.com/news/back_from_%s.rss" % n)
+  return reverse_rss_links
+
+def global_html_key(openring):
+  """Hash of everything that goes into every post's html()."""
+  h = hashlib.sha256()
+  snippets_dir = relative_to_absolute("snippets")
+  for fname in [__file__] + sorted(
+      os.path.join(snippets_dir, leaf) for leaf in os.listdir(snippets_dir)):
+    if os.path.isfile(fname):
+      with open(fname, 'rb') as inf:
+        h.update(repr((fname, inf.read())).encode('utf-8'))
+  h.update(repr((
+    config.site_dir,
+    sys.version,
+    etree.LXML_VERSION,
+    etree.tostring(openring, method='html'),
+    BEST_POSTS_JSON)).encode('utf-8'))
+  return h.hexdigest()
+
+def remove_if_present(fname):
+  try:
+    os.unlink(fname)
+  except FileNotFoundError:
+    pass
+
+def reuse_post_files(old_post, new_post, old_slug, new_slug,
+                     old_reverse_rss, new_reverse_rss):
+  """Populate a post's new files from the ones we generated last time.
+
+  Only call this if the post's html_key is unchanged.  Uses hard links
+  where possible, so never modify post files in place.  Returns whether
+  it succeeded: if not the caller needs to generate the post as usual.
+  """
+  try:
+    if old_reverse_rss == new_reverse_rss:
+      os.link(old_post, new_post)
+    else:
+      # The only thing that's different is the reverse rss link, in the
+      # header and footer.
+      with open(old_post) as inf:
+        html = inf.read()
+      if html.count(old_reverse_rss) != 2:
+        return False
+      with open(new_post, 'w') as outf:
+        outf.write(html.replace(old_reverse_rss, new_reverse_rss))
+    os.link(old_slug, new_slug)
+  except OSError:
+    # Don't leave a hard link to a live file for the caller to write to.
+    remove_if_present(new_post)
+    remove_if_present(new_slug)
+    return False
+  return True
 
 def delete_old_staging():
   for modifier in [config.new, config.prev]:
@@ -977,24 +1165,64 @@ def start():
 
   fb_links = []
 
-  for post in parsePosts():
-    fname_base = config.full_filename(
-      os.path.join(config.new(config.posts), post.name))
+  posts = parsePosts()
+  reverse_rss_links = reverse_rss_links_by_slug(posts)
+
+  # Generating the html for every post is most of our work, and normally
+  # almost none of them have changed since the last time we ran.  Skip the
+  # ones where nothing that goes into the page is different, and reuse the
+  # files from last time.
+  old_manifest = posts_manifest.load()
+  new_manifest = {}
+  global_key = global_html_key(posts[0].openring)
+  n_regenerated = 0
+
+  for post in posts:
+    fname_post = config.full_filename(
+      os.path.join(config.new(config.posts), post.name)) + '.html'
     fname_slug = config.full_filename(
       os.path.join(config.new(config.out), post.slug)) + '.html'
-    with open(fname_base + '.html', 'w') as outf:
-      outf.write(post.html())
-    shutil.copy(fname_base + '.html', fname_slug)
+    fname_redirect = config.full_filename(
+      os.path.join(config.new(config.posts), post.encoded_name)) + '.html'
+    reverse_rss = reverse_rss_links.get(post.slug, REVERSE_RSS_DEFAULT)
 
-    with open(config.full_filename(
-        os.path.join(config.new(config.posts), post.encoded_name)) + ".html",
-              "w") as outf:
+    html_key = post.html_key(global_key)
+    new_manifest[post.slug] = [html_key, post.name, reverse_rss]
+
+    for _, service_abbr, _, service_tag in post.services:
+      all_fetchable_comments.append((post.slug, "%s/%s" % (
+        service_abbr, service_tag)))
+
+    reused = False
+    if (post.slug in old_manifest and
+        # If the redirect would overwrite the post we can't use a hard link.
+        fname_redirect != fname_post):
+      old_html_key, old_name, old_reverse_rss = old_manifest[post.slug]
+      if old_html_key == html_key and old_name == post.name:
+        reused = reuse_post_files(
+          config.full_filename(
+            os.path.join(config.posts, post.name)) + '.html',
+          fname_post,
+          config.full_filename(
+            os.path.join(config.out, post.slug)) + '.html',
+          fname_slug,
+          old_reverse_rss,
+          reverse_rss)
+
+    if not reused:
+      n_regenerated += 1
+      html = post.html()
+      with open(fname_post, 'w') as outf:
+        outf.write(html.replace(REVERSE_RSS_TOKEN, reverse_rss))
+      with open(fname_slug, 'w') as outf:
+        outf.write(html.replace(REVERSE_RSS_TOKEN, REVERSE_RSS_DEFAULT))
+      st = os.stat(fname_slug)
+      os.chmod(fname_slug, st.st_mode & (stat.S_IRUSR | stat.S_IWUSR))
+
+    with open(fname_redirect, "w") as outf:
       outf.write(
         '<meta http-equiv=refresh content="0;URL=\'%s\'">\n' % (
           post.name))
-
-    st = os.stat(fname_slug)
-    os.chmod(fname_slug, st.st_mode & (stat.S_IRUSR | stat.S_IWUSR))
 
     if post.published:
       if len(front_page_list) < config.front_page_max:
@@ -1127,14 +1355,19 @@ dd {
   load_snippet('meta_viewport.html'),
   rss_link,
   load_html_js_snippet('google_analytics.js'),
-  links_partial(),
+  links_partial().replace(REVERSE_RSS_TOKEN, REVERSE_RSS_DEFAULT),
   tag,
   rss_link,
   intro,
   entries,
-  links_partial()))
+  links_partial().replace(REVERSE_RSS_TOKEN, REVERSE_RSS_DEFAULT)))
 
   edit_front_page(front_page_list)
+
+  # The manifest needs to describe what's in the live directories.  Remove
+  # it while we're swapping them, so if we fail partway through we'll
+  # regenerate everything next time.
+  posts_manifest.remove()
 
   for x in [
       config.posts, config.out, config.rss, config.rss_full]:
@@ -1142,6 +1375,11 @@ dd {
 
     os.rename(x, config.prev(x))
     os.rename(config.new(x), x)
+
+  posts_manifest.data = new_manifest
+  posts_manifest.dirty = True
+  posts_manifest.save()
+  print("regenerated %s of %s posts" % (n_regenerated, len(posts)))
 
   os.symlink(config.full_filename(os.path.join(config.out, 'all.html')),
              config.full_filename(os.path.join(config.out, 'index.html')))
