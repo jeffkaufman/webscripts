@@ -38,7 +38,7 @@ run_openring() {
 news_raw_changed=false
 if ! jgit diff --quiet HEAD -- news_raw.html; then
   news_raw_changed=true
-  (jgit commit -q -m "Update news_raw.html" -- news_raw.html && jgit push) &
+  (jgit commit -q -m "Update news_raw.html" -- news_raw.html && jgit push --quiet) &
 fi
 run_openring /home/jefftk/code/openring/in-small.html \
   /home/jefftk/jtk/current-openring.html &
@@ -53,7 +53,7 @@ wait
 
 # This is all cpu, so there's no benefit to running it in the background.
 if $news_raw_changed; then
-  jgit gc
+  jgit gc --quiet
 fi
 
 exit $status
