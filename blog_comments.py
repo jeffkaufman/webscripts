@@ -7,7 +7,8 @@ per post, which nginx serves and snippets/comment_script.js displays.
 
 Standard library only, so there's nothing to keep up to date.
 
-Everything lives in one state directory:
+Everything lives in one state directory.  It runs as its own user, with the
+directory setgid to a group that can read everything, for backups:
 
   config.json          settings, see load_config
   secret               signs cookies and unsubscribe links; made on first run
@@ -87,7 +88,7 @@ def read_json(path, default=None):
         return default
 
 
-def write_file(path, contents, mode=0o600):
+def write_file(path, contents, mode=0o640):
     """Replace path atomically, so a full disk can't leave half a file."""
     tmp = "%s.%s.tmp" % (path, secrets.token_hex(4))
     try:
@@ -102,7 +103,7 @@ def write_file(path, contents, mode=0o600):
         raise
 
 
-def write_json(path, value, mode=0o600):
+def write_json(path, value, mode=0o640):
     write_file(path, json.dumps(value) + "\n", mode)
 
 
