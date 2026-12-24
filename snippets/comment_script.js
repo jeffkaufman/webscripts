@@ -476,16 +476,19 @@ function comment_actions(anchor, service) {
     return "";  // deleted, so don't invite new replies
   }
   var actions = ["reply"];
-  if (comment && comment.uid && me.uid && (me.admin || comment.uid == me.uid)) {
+  if (comment && comment.uid && comment.uid == me.uid) {
     actions.push("delete");
   }
-  if (comment && comment.uid && me.admin && comment.uid != me.uid) {
-    actions.push("ban");
-  }
-  return actions.map(function(action) {
+  var h = actions.map(function(action) {
     return " <a href='#' class=commentaction data-action=" + action + ">" +
       action + "</a>";
   }).join("");
+  if (comment && comment.uid && me.admin && comment.uid != me.uid) {
+    h += " <a class=commentaction href='" + escape_html(
+      me.admin + "/moderate?post=" + encodeURIComponent(native_slug) +
+      "&id=" + comment.id) + "'>moderate</a>";
+  }
+  return h;
 }
 
 // Move replies under what they're replying to, whatever service that's on.
@@ -895,14 +898,10 @@ function handle_comment_click(e) {
     return;
   }
 
-  var data = {slug: native_slug, id: comment.id};
-  var question = "Delete this comment?";
-  if (action == "ban") {
-    data = {uid: comment.uid};
-    question = "Ban " + comment.name + " and hide all their comments?";
-  }
-  if (confirm(question)) {
-    comments_api(action, data, function(response) {
+  if (confirm("Delete this comment?")) {
+    comments_api("delete", {
+      slug: native_slug, id: comment.id
+    }, function(response) {
       if (response.error) {
         alert(response.error);
       }

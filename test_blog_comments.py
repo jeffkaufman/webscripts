@@ -16,6 +16,7 @@ import blog_comments as bc
 
 SITE = "https://blog.example"
 ADMIN = "admin@example.com"
+ADMIN_SITE = "https://admin.example"
 
 HN = [["eve", "https://hn.example/1", "hn-1", "<p>top &amp; more</p>", 5, [
     ["mal&lt;b&gt;", "https://hn.example/2", "hn-2", "nested", 6, []]]]]
@@ -23,18 +24,20 @@ HN = [["eve", "https://hn.example/1", "hn-1", "<p>top &amp; more</p>", 5, [
 
 class Person:
     """A browser: keeps cookies, and sends the headers a real one would."""
-    def __init__(self, name=None, email=None, subject=None):
+    def __init__(self, name=None, email=None, subject=None, site=SITE):
         self.cookies = {}
-        self.origin = SITE
+        self.site = self.origin = site
         if name:
             email = email or name.lower() + "@example.com"
             self.uid = self.keep(bc.log_in(
                 bc.Request(self.environ("GET", "/comments/login")),
-                "test", subject or name, email, name, "a-post"))
+                "test", subject or name, email, name,
+                "a-post" if site == SITE else "/"))
 
     def environ(self, method, path, body=b"", content_type=""):
         path, _, query = path.partition("?")
         return {"REQUEST_METHOD": method, "PATH_INFO": path,
+                "SERVER_NAME": self.site.removeprefix("https://"),
                 "QUERY_STRING": query, "CONTENT_TYPE": content_type,
                 "CONTENT_LENGTH": str(len(body)),
                 "HTTP_ORIGIN": self.origin,
@@ -47,8 +50,10 @@ class Person:
             if k == "Set-Cookie":
                 name, _, value = v.split(";")[0].partition("=")
                 self.cookies[name] = value
-        return bc.unsigned("session", urllib.parse.unquote(
-            self.cookies.get("jt_session", "")))
+        name = ("jt_session" if self.site == SITE
+                else "__Host-jt_admin_session")
+        return bc.unsigned(name, urllib.parse.unquote(
+            self.cookies.get(name, "")))
 
     def request(self, *args):
         response = bc.respond(self.environ(*args))
@@ -68,11 +73,20 @@ class Person:
     def review(self, rest, *approve):
         held = ["%s:%s" % (c["uid"], c["id"]) for c in bc.load_held()]
         return self.request(
-            "POST", "/comments/review", urllib.parse.urlencode(
+            "POST", "/review", urllib.parse.urlencode(
                 [("shown", x) for x in held] +
                 [("ok", x) for x in held if x.split(":")[0] in approve] +
                 [("rest", rest)]).encode(),
             "application/x-www-form-urlencoded")
+
+    def moderate(self, action, uid=None, comment=None):
+        """Pass uid to pick any published comment of theirs."""
+        comment = comment or [
+            c["id"] for c in public() if c["uid"] == uid][0]
+        return self.request(
+            "POST", "/moderate", urllib.parse.urlencode({
+                "post": "a-post", "id": comment, "action": action}).encode(),
+            "application/x-www-form-urlencoded").body
 
 
 def public(slug="a-post"):
@@ -97,11 +111,13 @@ class BlogCommentsTest(unittest.TestCase):
             "a-post": {"title": "A Post", "services": [["hn", "77"]]},
             "b-post": {"title": "B Post", "services": []}})
         bc.write_json(bc.state_path("config.json"), {
-            "site": SITE, "posts_file": posts_file, "admin_email": ADMIN,
+            "site": SITE, "admin_site": ADMIN_SITE,
+            "posts_file": posts_file, "admin_email": ADMIN,
             "admin_name": "Jeff Kaufman", "mail_from": "n@example.com",
             "reply_to": "r@example.com",
             "google_client_id": "cid", "google_client_secret": "cs"})
-        self.admin = Person("Admin", ADMIN)
+        self.jeff = Person("Admin", ADMIN)
+        self.admin = Person("Admin", ADMIN, site=ADMIN_SITE)
 
     def deliver(self, message):
         self.mail.append(message)
@@ -154,7 +170,7 @@ class BlogCommentsTest(unittest.TestCase):
     def test_review_ignores_comments_not_shown(self):
         Person("New").post()
         self.admin.request(
-            "POST", "/comments/review", b"rest=ban",
+            "POST", "/review", b"rest=ban",
             "application/x-www-form-urlencoded")
         self.assertEqual(len(bc.load_held()), 1)
 
@@ -164,17 +180,66 @@ class BlogCommentsTest(unittest.TestCase):
         spam.post()
         spam.review("keep", spam.uid)
         self.assertEqual(len(bc.load_held()), 1)
-        self.assertIn("error", alice.api("ban", uid=bob.uid))
         theirs = [c for c in public() if c["name"] == "Bob"][0]["id"]
         self.assertIn("error", alice.api("delete", slug="a-post", id=theirs))
-        self.assertIn("error", self.admin.api("ban", uid=self.admin.uid))
-        for who in [alice, Person()]:
-            self.assertNotIn(b"Spam", who.request(
-                "GET", "/comments/review").body)
+        # Not even for Jeff, if it's not on the admin site.
+        self.assertIn("error", self.jeff.api(
+            "delete", slug="a-post", id=theirs))
+        self.jeff.post("mine")
+        self.assertNotIn(b"value=ban", self.admin.request(
+            "GET", "/moderate?post=a-post&id=" + public()[-1]["id"]).body)
+        self.assertNotIn(b"Banned", self.admin.moderate(
+            "ban", self.jeff.uid))
+        before = public()
+        # Sessions from one site don't work on the other, or for others.
+        for cookies in [{}, alice.cookies, self.jeff.cookies, {
+                "__Host-jt_admin_session": self.jeff.cookies["jt_session"]}]:
+            who = Person(site=ADMIN_SITE)
+            who.cookies = dict(cookies)
+            for path in ["/", "/review", "/banned",
+                         "/moderate?post=a-post&id=" + theirs]:
+                response = who.request("GET", path)
+                self.assertEqual(response.status, "303 See Other")
+                self.assertEqual(response.body, b"")
+            who.moderate("ban", bob.uid)
+            who.moderate("delete", comment=theirs)
+            who.review("delete")
+        self.assertEqual(public(), before)
+        self.assertEqual(len(bc.load_held()), 1)
+        www = Person()
+        www.cookies = {"jt_session": urllib.parse.quote(bc.signed(
+            "__Host-jt_admin_session", self.admin.uid, 60))}
+        self.assertIn("log in", www.post()["error"])
+        with self.assertRaisesRegex(bc.UserError, "Not allowed"):
+            Person("Alice", site=ADMIN_SITE)
+
+    def test_moderate(self):
+        alice = self.approved("Alice")
+        alice.post("<b>two</b>")
+        first, second = [c["id"] for c in public()]
+        page = self.admin.request(
+            "GET", "/moderate?post=a-post&id=" + second).body
+        self.assertIn(b"&lt;b&gt;two", page)
+        self.assertIn(b"alice@example.com", page)
+        self.assertIn(b"Deleted", self.admin.moderate(
+            "delete", comment=second))
+        self.assertIn(b"Already gone", self.admin.moderate(
+            "delete", comment=second))
+        self.assertEqual([c["html"] for c in public()], ["<p>first</p>", ""])
+        self.assertIn(b"Banned", self.admin.moderate("ban", comment=first))
+        self.assertIn("can't comment", alice.post()["error"])
+
+    def test_only_shows_admin_link_to_admin(self):
+        for who, expected in [(Person("Alice"), False),
+                              (self.jeff, ADMIN_SITE)]:
+            self.assertEqual(json.loads(who.request(
+                "GET", "/comments/me").body)["admin"], expected)
+        response = Person().request("GET", "/comments")
+        self.assertEqual(dict(response.headers)["Location"], ADMIN_SITE + "/")
 
     def unban(self, who, uid):
         return who.request(
-            "POST", "/comments/banned", b"uid=" + uid.encode(),
+            "POST", "/banned", b"uid=" + uid.encode(),
             "application/x-www-form-urlencoded")
 
     def test_ban_hides_and_unban_restores(self):
@@ -186,8 +251,10 @@ class BlogCommentsTest(unittest.TestCase):
         alice.post("reply", parent=bobs)
         before = public(), public("b-post")
 
-        self.assertEqual(self.admin.api("ban", uid=bob.uid), {})
-        self.assertIn("error", self.admin.api("ban", uid=bob.uid))
+        bobs_id = bobs["id"]
+        self.assertIn(b"Banned", self.admin.moderate("ban", comment=bobs_id))
+        self.assertIn(b"Already gone", self.admin.moderate(
+            "ban", comment=bobs_id))
         self.assertEqual([c["name"] for c in public("b-post")], ["[deleted]"])
         self.assertEqual([c["name"] for c in public()],
                          ["Alice", "[deleted]", "[deleted]", "Alice"])
@@ -195,12 +262,11 @@ class BlogCommentsTest(unittest.TestCase):
         self.assertNotIn(bob.uid, json.dumps(public()))
         self.assertIn("can't comment", bob.post()["error"])
 
-        page = self.admin.request("GET", "/comments/banned").body.decode()
+        page = self.admin.request("GET", "/banned").body.decode()
         self.assertIn("bob@example.com", page)
         self.assertIn("&lt;b&gt;why&lt;/b&gt;", page)
-        for who in [alice, bob, Person()]:
-            self.assertNotIn(b"bob@", who.request(
-                "GET", "/comments/banned").body)
+        for who in [alice, bob, Person(site=ADMIN_SITE)]:
+            self.assertNotIn(b"bob@", who.request("GET", "/banned").body)
             self.unban(who, bob.uid)
         self.assertEqual([c["name"] for c in public("b-post")], ["[deleted]"])
 
@@ -209,25 +275,27 @@ class BlogCommentsTest(unittest.TestCase):
         self.assertEqual(bob.post()["status"], "published")
 
     def test_admin_pages(self):
-        eve, stranger = Person("Eve"), Person()
+        eve = Person("Eve")
         eve.post("rude")
-        index = self.admin.request("GET", "/comments").body.decode()
-        self.assertIn('/comments/review">Comments to review</a> (1)', index)
-        self.assertIn('/comments/banned">Banned people</a> (0)', index)
-        self.assertEqual(sorted(bc.ADMIN_PAGES), [
-            "/comments", "/comments/banned", "/comments/review"])
-        for path in bc.ADMIN_PAGES:
+        index = self.admin.request("GET", "/").body.decode()
+        self.assertIn('/review">Comments to review</a> (1)', index)
+        self.assertIn('/banned">Banned people</a> (0)', index)
+        stranger = Person(site=ADMIN_SITE)
+        for path in ["/", "/review", "/banned",
+                     "/moderate?post=a-post&id=abc"]:
             self.assertEqual(self.admin.request("GET", path).status, "200 OK")
-            response = eve.request("GET", path)
-            self.assertEqual(response.status, "403 Forbidden")
-            self.assertNotIn(b"/comments/", response.body)
-            self.assertEqual(
-                dict(stranger.request("GET", path).headers)["Location"],
-                SITE + "/comments/login?post=" + path)
-            self.assertEqual(bc.return_url(bc.load_config(), path),
-                             SITE + path)
-        self.assertEqual(stranger.request(
-            "GET", "/comments/login?post=//evil.example").status[:3], "400")
+            login = dict(stranger.request("GET", path).headers)["Location"]
+            self.assertEqual(login, ADMIN_SITE + "/login?" +
+                             urllib.parse.urlencode({"to": path}))
+            self.assertEqual(stranger.request(
+                "GET", login.removeprefix(ADMIN_SITE)).status[:3], "303")
+        for bad in ["", "//evil.example", "https://evil.example", "/login",
+                    "/review\n", "/review/../x"]:
+            self.assertEqual(stranger.request(
+                "GET", "/login?to=" + urllib.parse.quote(bad)).status[:3],
+                             "400", bad)
+        for path in ["/", "/review", "/banned", "/moderate"]:
+            self.assertEqual(self.jeff.request("GET", path).status[:3], "404")
 
     def test_ban_from_review_keeps_comment(self):
         eve = Person("Eve")
@@ -235,7 +303,7 @@ class BlogCommentsTest(unittest.TestCase):
         self.admin.review("ban")
         self.assertEqual(bc.load_held(), [])
         self.assertIn(b"rude", self.admin.request(
-            "GET", "/comments/banned").body)
+            "GET", "/banned").body)
         self.unban(self.admin, eve.uid)
         self.assertEqual([c["text"] for c in bc.load_held()], ["rude"])
         self.admin.review("keep", eve.uid)
@@ -258,7 +326,7 @@ class BlogCommentsTest(unittest.TestCase):
         self.assertIn("&amp;lt;script&amp;gt;", shown)
 
         Person("<script>y</script>").post("<script>x</script>")
-        page = self.admin.request("GET", "/comments/review").body
+        page = self.admin.request("GET", "/review").body
         self.assertNotIn(b"<script", page)
 
     def test_text_to_html(self):
@@ -308,7 +376,7 @@ class BlogCommentsTest(unittest.TestCase):
         nobody.origin = None
         for method, expected in [("GET", 2), ("POST", 0)]:
             nobody.request(method, link)
-            self.admin.post("x", parent=parent)
+            self.jeff.post("x", parent=parent)
             bob.post("x", parent=parent)
             self.assertEqual(len(self.mail) - 1, expected)
             self.mail.clear()
@@ -366,7 +434,7 @@ class BlogCommentsTest(unittest.TestCase):
         blanked = public()[0]
         self.assertEqual((blanked["name"], blanked["html"], blanked["uid"]),
                          ("[deleted]", "", ""))
-        self.admin.api("delete", slug="a-post", id=reply)
+        self.admin.moderate("delete", comment=reply)
         self.assertEqual([(c["id"], c["html"]) for c in public()][-1],
                          (reply, ""))
         self.assertEqual(public()[-1]["parent"]["id"], parent)
@@ -376,7 +444,7 @@ class BlogCommentsTest(unittest.TestCase):
         alice, bob, eve = [self.approved(x) for x in ["Alice", "Bob", "Eve"]]
         ids = [c["id"] for c in public()]
         alice.api("delete", slug="a-post", id=ids[0])
-        self.admin.api("ban", uid=eve.uid)
+        self.admin.moderate("ban", eve.uid)
         for parent in [ids[0], ids[2]]:
             self.assertEqual("published", bob.post(
                 "worked hard on this",
@@ -394,7 +462,7 @@ class BlogCommentsTest(unittest.TestCase):
         eve = Person("Eve")
         eve.post("held", parent=parent)
         self.assertIn(b"SECRET", self.admin.request(
-            "GET", "/comments/review").body)
+            "GET", "/review").body)
         alice.api("delete", slug="a-post", id=i)
         for directory, _, leaves in os.walk(self.dir):
             for leaf in leaves:
@@ -405,10 +473,10 @@ class BlogCommentsTest(unittest.TestCase):
         self.assertEqual(gone["parent"]["excerpt"], "")
         self.assertEqual(bc.read_comments("a-post")[kept]["text"], "kept")
         self.assertIn(b"[deleted]", self.admin.request(
-            "GET", "/comments/review").body)
+            "GET", "/review").body)
 
         # Banning and unbanning shouldn't bring it back.
-        self.admin.api("ban", uid=alice.uid)
+        self.admin.moderate("ban", alice.uid)
         self.unban(self.admin, alice.uid)
         self.assertEqual([c["name"] for c in public() if c["id"] == i],
                          ["[deleted]"])
@@ -418,7 +486,10 @@ class BlogCommentsTest(unittest.TestCase):
         for origin in ["https://evil.example", None, "null"]:
             alice.origin = self.admin.origin = origin
             self.assertIn("error", alice.post())
-            self.assertIn("error", self.admin.api("ban", uid=alice.uid))
+            self.assertIn(b"Wrong origin", self.admin.moderate(
+                "ban", alice.uid))
+        self.admin.origin = SITE  # the whole point of having two
+        self.assertIn(b"Wrong origin", self.admin.moderate("ban", alice.uid))
         alice.origin = SITE
         response = alice.request("POST", "/comments/post", b"{}", "text/plain")
         self.assertEqual(response.status, "400 Bad Request")
@@ -426,11 +497,11 @@ class BlogCommentsTest(unittest.TestCase):
     def test_forged_and_expired_sessions(self):
         mallory = Person()
         self.assertIn("log in", mallory.post()["error"])
-        good = bc.signed("session", self.admin.uid, 60)
+        good = bc.signed("jt_session", self.jeff.uid, 60)
         for bad in [good[:-1] + "x", "x|" + good.partition("|")[2],
-                    bc.signed("oauth", self.admin.uid, 60),
-                    bc.signed("session", self.admin.uid, -1),
-                    bc.signed("session", "../config", 60), "", "|", "é"]:
+                    bc.signed("jt_oauth", self.jeff.uid, 60),
+                    bc.signed("jt_session", self.jeff.uid, -1),
+                    bc.signed("jt_session", "../config", 60), "", "|", "é"]:
             mallory.cookies["jt_session"] = urllib.parse.quote(bad)
             self.assertIn("log in", mallory.post()["error"], bad)
 
@@ -441,7 +512,7 @@ class BlogCommentsTest(unittest.TestCase):
                             (" \n ", "Anonymous")]:
             self.approved(name)
             self.assertEqual(public()[-1]["name"], shown)
-        self.admin.post(name="ignored")
+        self.jeff.post(name="ignored")
         self.assertEqual([(c["name"], c["author"]) for c in public()[-2:]],
                          [("Anonymous", False), ("Jeff Kaufman", True)])
 
@@ -467,7 +538,7 @@ class BlogCommentsTest(unittest.TestCase):
 
     def test_public_has_no_private_information(self):
         self.approved("Alice")
-        self.admin.post("hi")
+        self.jeff.post("hi")
         for leaf in os.listdir(bc.state_path("public")):
             with open(bc.state_path("public", leaf)) as inf:
                 self.assertNotIn("@", inf.read())
@@ -566,15 +637,26 @@ class BlogCommentsTest(unittest.TestCase):
         self.assertEqual(json.loads(zed.request(
             "GET", "/comments/me").body)["name"], "Zed")
 
-    def test_google_login_returns_to_page(self):
-        for page in bc.ADMIN_PAGES:
-            zed = Person()
-            sent = self.start_login(zed, page)
-            with self.google_says(nonce=sent["state"]):
-                response = zed.request(
-                    "GET", "/comments/callback?code=c&state=" + sent["state"])
-            self.assertEqual(response.status, "303 See Other", response.body)
-            self.assertEqual(dict(response.headers)["Location"], SITE + page)
+    def test_google_login_admin_site(self):
+        for email, status in [(ADMIN, "303"), ("z@example.com", "403")]:
+            who = Person(site=ADMIN_SITE)
+            response = who.request("GET", "/login?to=/review")
+            sent = dict(urllib.parse.parse_qsl(
+                dict(response.headers)["Location"].partition("?")[2]))
+            self.assertEqual(sent["redirect_uri"], ADMIN_SITE + "/callback")
+            with self.google_says(nonce=sent["state"], email=email):
+                response = who.request(
+                    "GET", "/callback?code=c&state=" + sent["state"])
+            self.assertEqual(response.status[:3], status)
+            self.assertEqual("__Host-jt_admin_session" in who.cookies,
+                             email == ADMIN)
+            for k, v in response.headers:
+                if k == "Set-Cookie":
+                    self.assertRegex(v, "^__Host-.*; Path=/; .*Secure")
+                    self.assertNotIn("Domain", v)
+        self.assertEqual(dict(who.request(
+            "GET", "/login?to=/").headers)["Location"][:28],
+                         "https://accounts.google.com/")
 
     def test_google_login_rejects(self):
         for claims in [{"aud": "other"}, {"iss": "https://evil.example"},

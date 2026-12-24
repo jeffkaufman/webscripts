@@ -23,7 +23,7 @@ directory setgid to a group that can read everything, for backups:
 
 Usage:
   /etc/systemd/system/uwsgi-blog-comments.service runs this in uwsgi, with
-  BLOG_COMMENTS_DIR set, and nginx.conf sends /comments/ to it
+  BLOG_COMMENTS_DIR set, and nginx.conf sends it /comments/ and the admin site
   BLOG_COMMENTS_DIR=... blog_comments.py daily       # from cron
   BLOG_COMMENTS_DIR=... blog_comments.py regenerate  # rebuild public/
 """
@@ -57,6 +57,7 @@ MAX_REPLY_EMAILS_PER_DAY = 20
 MIN_SECONDS_TO_WRITE = 3
 REVIEW_EMAIL_SECONDS = 3 * 60 * 60
 SESSION_DAYS = 180
+ADMIN_SESSION_DAYS = 30
 DAY = 24 * 60 * 60
 
 GOOGLE_AUTH = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -65,6 +66,8 @@ GOOGLE_TOKEN = "https://oauth2.googleapis.com/token"
 SLUG_RE = re.compile(r"[a-zA-Z0-9_.-]{1,200}\Z")
 PARENT_ID_RE = re.compile(r"[\w.:/@=-]{1,200}\Z")
 ID_RE = re.compile(r"[a-f0-9]{1,64}\Z")
+ADMIN_PATH_RE = re.compile(
+    r"/(review|banned|moderate\?post=[a-zA-Z0-9_.-]+&id=[a-f0-9]+)?\Z")
 
 
 class UserError(Exception):
@@ -119,6 +122,9 @@ def load_config():
     """config.json has:
 
     site: "https://www.jefftk.com", without a trailing slash
+    admin_site: the same, for the domain that's only for moderating.  It's
+      separate so that a page on site running a script it shouldn't can't
+      moderate, even if we're logged in.
     posts_file: written by makerss.py; {slug: {title, services}}
     admin_email: whoever logs in to google with this can moderate
     admin_name: display name nobody else can use
@@ -461,6 +467,11 @@ def resolve_parent(config, slug, info, parent):
 class Request:
     def __init__(self, environ):
         self.config = load_config()
+        # nginx sets this from its own config, not from what the browser sent.
+        self.on_admin_site = environ["SERVER_NAME"] == urllib.parse.urlsplit(
+            self.config["admin_site"]).hostname
+        self.site = self.config[
+            "admin_site" if self.on_admin_site else "site"]
         self.method = environ["REQUEST_METHOD"]
         self.path = environ["PATH_INFO"]
         self.query = dict(urllib.parse.parse_qsl(
@@ -479,12 +490,11 @@ class Request:
         for part in environ.get("HTTP_COOKIE", "").split(";"):
             k, _, v = part.strip().partition("=")
             self.cookies.setdefault(k, urllib.parse.unquote(v))
-        self.user = load_user(unsigned(
-            "session", self.cookies.get("jt_session")))
+        self.user = load_user(self.unsigned_cookie("session"))
 
     def check_origin(self):
         """Other sites can't post here using our visitors' cookies."""
-        if self.origin != self.config["site"]:
+        if self.origin != self.site:
             raise UserError("Wrong origin.", "403 Forbidden")
 
     def json(self):
@@ -508,11 +518,30 @@ class Request:
         return self.user
 
     def require_admin(self):
-        if not is_admin(self.config, self.user):
+        if not self.on_admin_site or not is_admin(self.config, self.user):
             raise UserError("Not allowed.", "403 Forbidden")
+
+    def cookie_name(self, name):
+        if not self.on_admin_site:
+            return "jt_" + name
+        # Browsers don't let other domains set __Host- cookies for us.
+        return ("__Host-" if self.site.startswith("https:") else "") + (
+            "jt_admin_" + name)
+
+    def signed_cookie(self, name, value, seconds):
+        """The two sites' cookies aren't interchangeable."""
+        return self.cookie(
+            name, signed(self.cookie_name(name), value, seconds), seconds)
+
+    def unsigned_cookie(self, name):
+        name = self.cookie_name(name)
+        return unsigned(name, self.cookies.get(name))
 
     def cookie(self, name, value, seconds, path="/comments",
                http_only=True):
+        name = self.cookie_name(name)
+        if self.on_admin_site:
+            path = "/"  # needed for __Host-
         c = http.cookies.SimpleCookie()
         # Escape everything, or SimpleCookie adds quotes that we don't expect.
         c[name] = urllib.parse.quote(value, safe="")
@@ -520,7 +549,7 @@ class Request:
         c[name]["max-age"] = int(seconds)
         c[name]["samesite"] = "Lax"
         c[name]["httponly"] = http_only
-        c[name]["secure"] = self.config["site"].startswith("https:")
+        c[name]["secure"] = self.site.startswith("https:")
         return ("Set-Cookie", c[name].OutputString())
 
 
@@ -568,7 +597,9 @@ body { max-width: 550px; margin: 8px }
 
 # --- logging in ------------------------------------------------------------
 
-def check_open():
+def check_open(request):
+    if request.on_admin_site:
+        return
     if os.path.exists(state_path("readonly")):
         raise UserError("Commenting is turned off right now.",
                         "503 Service Unavailable")
@@ -578,15 +609,14 @@ def b64url(data):
     return base64.urlsafe_b64encode(data).decode().rstrip("=")
 
 
-ADMIN_PAGES = ["/comments", "/comments/review", "/comments/banned"]
-
-
 def admin_only(handler):
-    """For the pages in ADMIN_PAGES: offers a login if there isn't one."""
+    """For pages on the admin site: offers a login if there isn't one."""
     def handle(request):
         if request.method == "GET" and not request.user:
-            return redirect("%s/comments/login?post=%s" % (
-                request.config["site"], request.path))
+            return redirect(request.site + "/login?" + urllib.parse.urlencode(
+                {"to": request.path + (
+                    "?" + urllib.parse.urlencode(request.query)
+                    if request.query else "")}))
         if request.method == "POST":
             request.check_origin()
         request.require_admin()
@@ -594,23 +624,30 @@ def admin_only(handler):
     return handle
 
 
-def return_url(config, slug):
-    """Only ever send people back to one of our own pages."""
-    if slug in ADMIN_PAGES:
-        return config["site"] + slug
-    post_info(config, slug)
-    return "%s/p/%s" % (config["site"], slug)
+def return_url(request, to):
+    """Only ever send people back to one of our own pages.  This is the post's
+    slug, or on the admin site the path."""
+    if request.on_admin_site:
+        if not ADMIN_PATH_RE.match(to):
+            raise UserError("No such page.")
+        return request.site + to
+    post_info(request.config, to)
+    return "%s/p/%s" % (request.site, to)
+
+
+def callback_url(request):
+    return request.site + (
+        "/callback" if request.on_admin_site else "/comments/callback")
 
 
 def handle_login(request):
-    check_open()
-    config = request.config
-    slug = request.query.get("post", "")
-    return_url(config, slug)  # raises if it's not real
+    check_open(request)
+    to = request.query.get("to" if request.on_admin_site else "post", "")
+    return_url(request, to)  # raises if it's not real
     state, verifier = secrets.token_urlsafe(24), secrets.token_urlsafe(48)
     return redirect(GOOGLE_AUTH + "?" + urllib.parse.urlencode({
-        "client_id": config["google_client_id"],
-        "redirect_uri": config["site"] + "/comments/callback",
+        "client_id": request.config["google_client_id"],
+        "redirect_uri": callback_url(request),
         "response_type": "code",
         "scope": "openid email profile",
         "state": state,
@@ -618,19 +655,20 @@ def handle_login(request):
         "code_challenge": b64url(hashlib.sha256(verifier.encode()).digest()),
         "code_challenge_method": "S256",
         "prompt": "select_account",
-    }), [request.cookie("jt_oauth", signed(
-        "oauth", json.dumps([state, verifier, slug]), 600), 600)])
+    }), [request.signed_cookie(
+        "oauth", json.dumps([state, verifier, to]), 600)])
 
 
-def google_identity(config, code, verifier, nonce):
+def google_identity(request, code, verifier, nonce):
     """Trade the code for who they are.  We get the token directly from
     google over https, so per the openid spec we don't need to check its
     signature."""
+    config = request.config
     with urllib.request.urlopen(GOOGLE_TOKEN, urllib.parse.urlencode({
             "code": code,
             "client_id": config["google_client_id"],
             "client_secret": config["google_client_secret"],
-            "redirect_uri": config["site"] + "/comments/callback",
+            "redirect_uri": callback_url(request),
             "grant_type": "authorization_code",
             "code_verifier": verifier}).encode(), timeout=15) as response:
         payload = json.load(response)["id_token"].split(".")[1]
@@ -646,8 +684,11 @@ def google_identity(config, code, verifier, nonce):
     return claims["sub"], claims["email"], claims.get("name", "")
 
 
-def log_in(request, provider, subject, email, name, slug):
+def log_in(request, provider, subject, email, name, to):
     """Find or make the user, and send them back with a session cookie."""
+    if request.on_admin_site and not is_admin(
+            request.config, {"email": email}):
+        raise UserError("Not allowed.", "403 Forbidden")
     uid = hashlib.sha256(
         ("%s:%s" % (provider, subject)).encode()).hexdigest()[:20]
     with lock():
@@ -663,35 +704,36 @@ def log_in(request, provider, subject, email, name, slug):
             user["status"] = "approved"
             user["name"] = request.config["admin_name"]
         save_user(user)
-    seconds = SESSION_DAYS * DAY
-    return redirect(return_url(request.config, slug), [
-        request.cookie("jt_session", signed("session", uid, seconds), seconds),
+    seconds = DAY * (
+        ADMIN_SESSION_DAYS if request.on_admin_site else SESSION_DAYS)
+    return redirect(return_url(request, to), [
+        request.signed_cookie("session", uid, seconds),
         # So pages know whether it's worth asking us who's logged in.
-        request.cookie("jt_commenter", "1", seconds, "/", http_only=False),
-        request.cookie("jt_oauth", "", 0)])
+        request.cookie("commenter", "1", seconds, "/", http_only=False),
+        request.cookie("oauth", "", 0)])
 
 
 def handle_callback(request):
-    check_open()
-    saved = unsigned("oauth", request.cookies.get("jt_oauth"))
+    check_open(request)
+    saved = request.unsigned_cookie("oauth")
     if not saved:
         raise UserError("That login took too long; please go back to the "
                         "post and try again.")
-    state, verifier, slug = json.loads(saved)
+    state, verifier, to = json.loads(saved)
     if not hmac.compare_digest(state.encode(),
                                request.query.get("state", "").encode()):
         raise UserError("Login mismatch; please try again.")
     if "code" not in request.query:  # they pressed cancel
-        return redirect(return_url(request.config, slug))
+        return redirect(return_url(request, to))
     return log_in(request, "google", *google_identity(
-        request.config, request.query["code"], verifier, state), slug)
+        request, request.query["code"], verifier, state), to)
 
 
 def handle_logout(request):
     request.check_origin()
     return json_response({}, headers=[
-        request.cookie("jt_session", "", 0),
-        request.cookie("jt_commenter", "", 0, "/", http_only=False)])
+        request.cookie("session", "", 0),
+        request.cookie("commenter", "", 0, "/", http_only=False)])
 
 
 def handle_me(request):
@@ -702,7 +744,9 @@ def handle_me(request):
     return json_response({
         "uid": user["id"],
         "name": user["name"],
-        "admin": is_admin(request.config, user),
+        # Where to moderate, if they can.
+        "admin": is_admin(request.config, user) and (
+            request.config["admin_site"]),
         "notify": user["notify"],
         "approved": user["status"] == "approved",
         "held": held and {"slug": held["slug"],
@@ -739,7 +783,7 @@ def comparable(name):
 
 def handle_post(request):
     request.check_origin()
-    check_open()
+    check_open(request)
     config = request.config
     uid = request.require_user()["id"]
     data = request.json()
@@ -815,7 +859,7 @@ def handle_delete(request):
         if not comment or comment.get("deleted"):
             raise UserError("No such comment.")
         if comment["uid"] != user["id"]:
-            request.require_admin()
+            raise UserError("Not allowed.", "403 Forbidden")
         delete_comment(slug, comment["id"])
         regenerate(slug)
     return json_response({})
@@ -863,17 +907,47 @@ def regenerate_posts_by(user):
         regenerate(slug)
 
 
-def handle_ban(request):
-    request.check_origin()
-    request.require_admin()
-    uid = request.json().get("uid")
+def to_site(request):
+    """For www.jefftk.com/comments, which is easier to remember."""
+    return redirect(request.config["admin_site"] + "/")
+
+
+@admin_only
+def handle_moderate(request):
+    """Linked from each published comment, when we're logged in there."""
+    post = request.method == "POST"
+    data = {k: v[0] for k, v in request.form().items()} if post else (
+        request.query)
+    slug = data.get("post")
+    post_info(request.config, slug)
+    back = '<p><a href="%s">Back to the post</a>' % html.escape(
+        "%s/p/%s#comments" % (request.config["site"], slug))
     with lock():
-        user = load_user(uid if isinstance(uid, str) else None)
-        if (not user or user["status"] == "banned"
-                or is_admin(request.config, user)):
-            raise UserError("Can't ban that.")
-        ban_user(user)
-    return json_response({})
+        comment = read_comments(slug).get(data.get("id"))
+        user = comment and load_user(comment["uid"])
+        if not user or user["status"] == "banned":
+            return page("Already gone", back)
+        can_ban = not is_admin(request.config, user)
+        if post and data.get("action") == "delete":
+            delete_comment(slug, comment["id"])
+            regenerate(slug)
+            return page("Deleted", back)
+        if post and data.get("action") == "ban" and can_ban:
+            ban_user(user)
+            return page("Banned", back)
+    return page("Moderate", """
+<form method=post action="/moderate" class=held>
+<b>%s</b> (%s)
+%s
+<input type=hidden name=post value="%s">
+<input type=hidden name=id value="%s">
+<p><button name=action value=delete>Delete this comment</button>
+%s</form>%s""" % (
+        html.escape(comment["name"]), html.escape(user["email"]),
+        text_to_html(comment["text"]), html.escape(slug),
+        html.escape(comment["id"]),
+        "<p><button name=action value=ban>Ban them, and hide all their "
+        "comments</button>" if can_ban else "", back))
 
 
 @admin_only
@@ -882,8 +956,8 @@ def handle_index(request):
                  for leaf in os.listdir(state_path("users"))
                  if leaf.endswith(".json"))
     return page("Comments", """
-<p><a href="/comments/review">Comments to review</a> (%s)
-<p><a href="/comments/banned">Banned people</a> (%s)""" % (
+<p><a href="/review">Comments to review</a> (%s)
+<p><a href="/banned">Banned people</a> (%s)""" % (
         len(load_held()), banned))
 
 
@@ -895,7 +969,7 @@ def handle_banned(request):
             user = load_user(request.form().get("uid", [""])[0])
             if user and user["status"] == "banned":
                 unban_user(user)
-        return redirect(request.config["site"] + "/comments/banned")
+        return redirect(request.site + "/banned")
 
     users = [load_user(leaf.removesuffix(".json"))
              for leaf in os.listdir(state_path("users"))
@@ -919,7 +993,7 @@ def handle_banned(request):
             for note, group in [(", never published", [held] if held else []),
                                 ("", published[user["id"]])]
             for c in group)
-        out.append("""<form method=post action="/comments/banned" class=held>
+        out.append("""<form method=post action="/banned" class=held>
 <b>%s</b> (%s), banned %s
 <input type=hidden name=uid value="%s"> <button>Unban</button>
 %s</form>""" % (html.escape(user["name"]), html.escape(user["email"]),
@@ -948,7 +1022,7 @@ def send_review_email(config):
         config, config["admin_email"],
         "%s comment%s waiting for review" % (
             len(held), "" if len(held) == 1 else "s"),
-        "%s/comments/review\n\n%s\n" % (config["site"], "\n".join(
+        "%s/review\n\n%s\n" % (config["admin_site"], "\n".join(
             "%s: %s" % (c["name"], excerpt(c["text"], 100))
             for c in sorted(held, key=review_order)[:20])))
 
@@ -998,11 +1072,11 @@ def handle_review(request):
 <div class=context>%s</div>
 %s</div>""" % (key, html.escape(comment["name"]), html.escape(user["email"]),
                key, context, text_to_html(comment["text"])))
-    banned_link = '<p><a href="/comments/banned">Banned people</a>'
+    banned_link = '<p><a href="/banned">Banned people</a>'
     if not out:
         return page("Comments to review", "<p>Nothing waiting." + banned_link)
     return page("Comments to review (%s)" % len(out), """
-<form method=post action="/comments/review">
+<form method=post action="/review">
 %s
 %s
 </form>""" % ("\n".join(out), REVIEW_BUTTONS) + banned_link)
@@ -1041,7 +1115,7 @@ def finish_review(request):
                 os.remove(state_path("review_emailed"))
     for slug, comment in published:
         notify(request.config, slug, comment, admin_knows=True)
-    return redirect(request.config["site"] + "/comments/review")
+    return redirect(request.site + "/review")
 
 
 def handle_unsubscribe(request):
@@ -1069,20 +1143,27 @@ def handle_unsubscribe(request):
 
 
 HANDLERS = {
-    ("GET", "/comments"): handle_index,
+    ("GET", "/comments"): to_site,
     ("GET", "/comments/login"): handle_login,
     ("GET", "/comments/callback"): handle_callback,
     ("GET", "/comments/me"): handle_me,
-    ("GET", "/comments/review"): handle_review,
-    ("GET", "/comments/banned"): handle_banned,
     ("GET", "/comments/unsubscribe"): handle_unsubscribe,
     ("POST", "/comments/logout"): handle_logout,
     ("POST", "/comments/post"): handle_post,
     ("POST", "/comments/delete"): handle_delete,
-    ("POST", "/comments/ban"): handle_ban,
-    ("POST", "/comments/review"): handle_review,
-    ("POST", "/comments/banned"): handle_banned,
     ("POST", "/comments/unsubscribe"): handle_unsubscribe,
+}
+
+ADMIN_HANDLERS = {
+    ("GET", "/"): handle_index,
+    ("GET", "/login"): handle_login,
+    ("GET", "/callback"): handle_callback,
+    ("GET", "/review"): handle_review,
+    ("GET", "/banned"): handle_banned,
+    ("GET", "/moderate"): handle_moderate,
+    ("POST", "/review"): handle_review,
+    ("POST", "/banned"): handle_banned,
+    ("POST", "/moderate"): handle_moderate,
 }
 
 
@@ -1096,11 +1177,12 @@ def respond(environ):
         return page("Sorry", "<p>" + html.escape(message), status)
 
     try:
-        handler = HANDLERS.get(
-            (environ["REQUEST_METHOD"], environ["PATH_INFO"]))
+        request = Request(environ)
+        handler = (ADMIN_HANDLERS if request.on_admin_site else HANDLERS).get(
+            (request.method, request.path))
         if not handler:
             raise UserError("Not found.", "404 Not Found")
-        return handler(Request(environ))
+        return handler(request)
     except UserError as e:
         return error(str(e), e.status)
     except Exception:

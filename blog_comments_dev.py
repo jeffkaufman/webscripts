@@ -7,7 +7,8 @@ going to a local directory.
 
 Usage: blog_comments_dev.py STATE_DIR [PORT]
 
-Then visit http://localhost:8011/p/limiting-charging-to-80
+Then visit http://localhost:8011/p/limiting-charging-to-80 or, to moderate,
+http://127.0.0.1:8011
 
 "Log in with Google" shows a list of made up people instead.  If there's a
 STATE_DIR/google.json, as downloaded from the google console, then you can also
@@ -49,7 +50,7 @@ def fetch(path):
         return response.read().decode("utf-8")
 
 
-def make_app(state_dir, site):
+def make_app(state_dir, site, admin_site):
     os.makedirs(state_dir, exist_ok=True)
     os.environ["BLOG_COMMENTS_DIR"] = state_dir
     import blog_comments as bc
@@ -58,7 +59,7 @@ def make_app(state_dir, site):
     posts_file = bc.state_path("comment_posts.json")
     google = bc.read_json(bc.state_path("google.json"), {}).get("web", {})
     bc.write_json(bc.state_path("config.json"), {
-        "site": site, "posts_file": posts_file,
+        "site": site, "admin_site": admin_site, "posts_file": posts_file,
         "admin_email": "jeff.kaufman@example.com",
         "admin_name": "Jeff Kaufman",
         "mail_from": "notifications@example.com",
@@ -84,36 +85,40 @@ def make_app(state_dir, site):
                 message = email.message_from_binary_file(
                     inf, policy=email.policy.default)
             text = html.escape("\n".join(
-                ["%s: %s" % (k, message[k]) for k in ["From", "To", "Subject"]] +
+                ["%s: %s" % (k, message[k])
+                 for k in ["From", "To", "Subject"]] +
                 ["", message.get_content()]))
             out.append("<pre style='white-space: pre-wrap'>%s</pre>" % re.sub(
-                r"(http://localhost:[^\s]*)", r'<a href="\1">\1</a>', text))
+                r"(http://(?:localhost|127.0.0.1):[^\s]*)",
+                r'<a href="\1">\1</a>', text))
         return "<h3>Email, newest first</h3>" + (
             '<p><a href="/outbox/daily">Run the daily job now</a>') + (
             "<hr>".join(out) or "Nothing yet.")
 
-    real_login = bc.HANDLERS["GET", "/comments/login"]
+    real_login = bc.handle_login
 
     def handle_login(request):
         if "real" in request.query:
             return real_login(request)
-        bc.check_open()
-        slug = request.query.get("post", "")
-        bc.return_url(request.config, slug)
+        bc.check_open(request)
+        key = "to" if request.on_admin_site else "post"
+        to = request.query.get(key, "")
+        bc.return_url(request, to)
         if "as" in request.query:
             name = request.query["as"]
             return bc.log_in(
                 request, "dev", name,
-                name.lower().replace(" ", ".") + "@example.com", name, slug)
+                name.lower().replace(" ", ".") + "@example.com", name, to)
         return bc.page("Pretend to be", "".join(
-            '<p><a href="/comments/login?%s">%s</a>' % (
+            '<p><a href="?%s">%s</a>' % (
                 html.escape(urllib.parse.urlencode(
-                    {"post": slug, "as": person})), html.escape(person))
+                    {key: to, "as": person})), html.escape(person))
             for person in PEOPLE) + (
-                '<p><a href="/comments/login?%s">Really log in with Google</a>'
+                '<p><a href="?%s">Really log in with Google</a>'
                 % html.escape(urllib.parse.urlencode(
-                    {"post": slug, "real": 1})) if google else ""))
+                    {key: to, "real": 1})) if google else ""))
     bc.HANDLERS["GET", "/comments/login"] = handle_login
+    bc.ADMIN_HANDLERS["GET", "/login"] = handle_login
 
     def built_page(slug):
         try:
@@ -163,6 +168,10 @@ def make_app(state_dir, site):
 
     def app(environ, start_response):
         path = environ["PATH_INFO"]
+        # On the server nginx sets this.
+        environ["SERVER_NAME"] = environ["HTTP_HOST"].split(":")[0]
+        if environ["SERVER_NAME"] == "127.0.0.1":
+            return bc.application(environ, start_response)
         content_type = "text/html; charset=utf-8"
         try:
             if path.startswith("/comments/data/"):
@@ -207,7 +216,9 @@ class QuietHandler(WSGIRequestHandler):
 
 def start(state_dir, port="8011"):
     site = "http://localhost:%s" % port
-    app = make_app(os.path.abspath(state_dir), site)
+    # A different name for the same server, so it has its own cookies.
+    app = make_app(os.path.abspath(state_dir), site,
+                   "http://127.0.0.1:%s" % port)
     server = make_server("127.0.0.1", int(port), app, ThreadingServer,
                          QuietHandler)
     print("%s/p/limiting-charging-to-80" % site, flush=True)
