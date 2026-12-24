@@ -12,9 +12,19 @@
 .newcomment { border-left: 1px solid black;
               padding-left: 5px; }
 .commentlink {font-style: italic;
-              font-size: 80%;
-              visibility: hidden;}
-.comment:hover .commentlink {visibility: visible}
+              font-size: 80%;}
+.commentaction {font-style: italic;
+                font-size: 80%;}
+@media (hover: hover) {
+  .commentlink, .commentaction {visibility: hidden;}
+  .comment:hover .commentlink,
+  .comment:hover .commentaction {visibility: visible;}
+}
+.commentform {max-width: 448px; margin: 0.5em 0;}
+.commentform textarea {width: 100%;
+                       box-sizing: border-box;
+                       font: inherit;}
+.commenttrap {position: absolute; left: -9999px;}
 .highlighted {background-color: lightyellow;}
 #top-posts ul  {
   padding-left: 0;

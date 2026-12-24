@@ -147,6 +147,10 @@ class Configuration:
 
     self.max_update_chars = 500
 
+    # Whether people can comment directly on the blog, via blog_comments.py.
+    # Off until that's set up on the server.
+    self.native_comments = False
+
   def full_url(self, leaf):
     return os.path.join(self.site_url, leaf)
 
@@ -790,10 +794,18 @@ class Post:
     content.append(parse('<div id=newer-older>%s%s</div>' % (
       newer_section, older_section)))
 
-    if self.services:
+    native_comments = config.native_comments and self.published
+    comment_via = ['<a href="%s">%s</a>' % (service_link, service_name)
+                   for service_name, _, service_link, _ in self.services]
+    if comment_via and native_comments:
+      comment_via.append('or directly here:')
+    if comment_via:
       content.append(parse('<p>Comment via: %s</p>\n' % (
-        ', '.join('<a href="%s">%s</a>' % (service_link, service_name)
-                  for service_name, _, service_link, _ in self.services))))
+        ', '.join(comment_via))))
+    elif native_comments:
+      content.append(parse('<p>Add a comment:</p>\n'))
+
+    if self.services or native_comments:
       # The comment script is large and identical on every post, so parse
       # it once and then fill in the per-post script.
       comments = parse_constant('''\
@@ -802,11 +814,14 @@ class Post:
 <script nonce="{{NONCE}}" type="text/javascript">
 </script>
 </div>''' % load_html_js_snippet('comment_script.js'))
-      comments[-1].text = '\n%s\n' % '\n'.join(
+      setup = [
         "pullComments('/wsgi/json-comments/%s/%s', '%s');\n" % (
           service_abbr, service_tag, service_name)
         for service_name, service_abbr, service_link, service_tag
-        in self.services)
+        in self.services]
+      if native_comments:
+        setup.append("setupNativeComments(%s);\n" % json.dumps(self.name))
+      comments[-1].text = '\n%s\n' % '\n'.join(setup)
       content.append(comments)
 
     wrapper.append(content)
@@ -888,13 +903,18 @@ class Post:
 
   def rss(self):
     element = deepcopy(self.element)
-    if self.services:
-      comments_links = ', '.join(
-        '<a href="%s">%s</a>' % (
-          service_link, service_name)
-        for (service_name, _, service_link, _) in self.services)
+    comment_via = ['<a href="%s">%s</a>' % (service_link, service_name)
+                   for service_name, _, service_link, _ in self.services]
+    if config.native_comments and self.published:
+      here = 'on <a href="%s#comments">jefftk.com</a>' % (
+        config.full_url(self.link()))
+      if comment_via:
+        comment_via.append('or ' + here)
+      else:
+        element.append(parse('<p><i>Comment %s</i>' % here))
+    if comment_via:
       element.append(parse('<p><i>Comment via: %s</i>' %
-                                      comments_links))
+                           ', '.join(comment_via)))
 
     html = self.bare_html(element)
     # Temporary work-around for LW not handling relative URLs in RSS import
@@ -1264,6 +1284,18 @@ def start():
 
   with open("%s/dated_comment_services.json" % config.site_dir, "w") as outf:
     json.dump(dated_comment_services, outf)
+
+  # For blog_comments.py, which reads this on each request, so rename into
+  # place.  This is public, so no drafts.
+  comment_posts = "%s/comment_posts.json" % config.site_dir
+  with open(comment_posts + ".tmp", "w") as outf:
+    json.dump({
+      post.name: {
+        "title": post.title,
+        "services": [(service_abbr, service_tag)
+                     for _, service_abbr, _, service_tag in post.services]}
+      for post in posts if post.published}, outf)
+  os.rename(comment_posts + ".tmp", comment_posts)
   with open("%s/all_fetchable_comments.txt" % config.site_dir, "w") as outf:
     for slug, fetchable_comment in all_fetchable_comments:
       outf.write("%s %s\n" % (slug, fetchable_comment))

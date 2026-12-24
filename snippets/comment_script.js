@@ -23,7 +23,8 @@ function ajaxJsonRequest(url, callback) {
   //to the server. Specifiy the page name and the URL parameters to send
   http.open('get', url);
   http.onreadystatechange = function() {
-    if(http.readyState == 4){
+    // There's no response if they leave the page while it's loading.
+    if(http.readyState == 4 && http.responseText){
       callback(JSON.parse(http.responseText));
     }
   }
@@ -326,13 +327,19 @@ function display_posts_helper(comments) {
         '<a href="https://$1">$1</a>');
     }
 
-    h += "<div class=comment id='" + anchor + "' ts=" + ts + ">";
-    h += "<a href='" + user_link + "'>" + name + "</a> (";
-    if (ts > 1) {
-      h += friendly_ts(ts) + ", ";
+    h += "<div class=comment id='" + anchor + "' ts=" + ts +
+      " data-service='" + service + "'>";
+    if (service == native_service) {
+      h += native_header(anchor, name, ts);
+    } else {
+      h += "<a href='" + user_link + "'>" + name + "</a> (";
+      if (ts > 1) {
+        h += friendly_ts(ts) + ", ";
+      }
+      h += "via " +  service_abbr(service) + "):";
     }
-    h += "via " +  service_abbr(service) + "):";
     h += "<a href='#" + anchor + "' class=commentlink>link</a>";
+    h += comment_actions(anchor, service);
     h += "<div";
     if (last_visit.length > 0 && ts > last_visit/1000) {
       h += " class=newcomment";
@@ -355,12 +362,14 @@ function gotComments(serviceName, response) {
   redrawComments();
   if (window.location.hash && window.location.hash.length > 0) {
     var s = window.location.hash;
-    window.location.hash = "";
-    window.location.hash = s;
-
     var highlighted_comment = document.getElementById(s.replace('#', ''));
-    if (highlighted_comment) {
-      highlighted_comment.className += " highlighted";
+    // Links to #comments are for the comment box, which doesn't move.
+    if (s != "#comments") {
+      window.location.hash = "";
+      window.location.hash = s;
+      if (highlighted_comment) {
+        highlighted_comment.className += " highlighted";
+      }
     }
   }
 }
@@ -386,6 +395,7 @@ function all_comments_sorted() {
       comments.push(comment_copy);
     }
   }
+  comments = drop_deleted(attach_native_replies(comments));
   comments = hide_serialized_post(comments);
 
   var ts_comment = [];
@@ -408,14 +418,523 @@ function redrawComments() {
   window.dictionary = dictionary;
   window.quoting = quoting;
   h += "</div>";
+  var focus = save_form_focus();
   d.innerHTML=h;
+  place_comment_forms(d, focus);
 }
 
 function pullComments(wsgiUrl, serviceName) {
+  service_ids[serviceName] = wsgiUrl.split("/")[3];
   ajaxJsonRequest(wsgiUrl.replace("json-comments", "json-comments-cached"), function(response) {
     gotComments(serviceName, response);
     ajaxJsonRequest(wsgiUrl, function(response) {
       gotComments(serviceName, response);
     });
+  });
+}
+
+// Comments left directly on the blog.  Reading them is just fetching a static
+// file; see blog_comments.py for the server side.
+
+var native_service = "jt";
+var native_slug = null;    // which post this is, once setupNativeComments runs
+var native_comments = {};  // anchor -> comment as sent by the server
+var service_ids = {};      // "hacker news" -> "hn"
+var me = {};               // who's logged in, if anyone
+var top_form = null;       // always there, once we know who's logged in
+var reply_forms = {};      // anchor of parent -> open reply form
+
+function escape_html(s) {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;').replace(/'/g, '&#x27;');
+}
+
+function native_header(anchor, name, ts) {
+  var comment = native_comments[anchor];
+  var h = "<b>" + name + "</b> (" + (comment.author ? "author, " : "") +
+      friendly_ts(ts) + "):";
+  if (comment.detached) {
+    // We couldn't find what this is replying to, so say what it was.
+    var parent_name = escape_html(comment.parent.name);
+    h += "<br><i>replying to " + (comment.parent.link ?
+      "<a rel=nofollow href='" + escape_html(comment.parent.link) + "'>" +
+      parent_name + "</a>" : parent_name) + "</i> ";
+  }
+  return h;
+}
+
+function writing_reply_to(anchor) {
+  return !!(reply_forms[anchor] || (me.uid && load_drafts()[anchor]));
+}
+
+function comment_actions(anchor, service) {
+  if (!native_slug) {
+    return "";
+  }
+  var comment = service == native_service ? native_comments[anchor] : null;
+  if (comment && !comment.uid && !writing_reply_to(anchor)) {
+    return "";  // deleted, so don't invite new replies
+  }
+  var actions = ["reply"];
+  if (comment && comment.uid && me.uid && (me.admin || comment.uid == me.uid)) {
+    actions.push("delete");
+  }
+  if (comment && comment.uid && me.admin && comment.uid != me.uid) {
+    actions.push("ban");
+  }
+  return actions.map(function(action) {
+    return " <a href='#' class=commentaction data-action=" + action + ">" +
+      action + "</a>";
+  }).join("");
+}
+
+// Move replies under what they're replying to, whatever service that's on.
+function attach_native_replies(comments) {
+  var by_key = {};
+  function index(comment) {
+    by_key[(service_ids[comment[6]] || comment[6]) + "/" +
+           comment[2]] = comment;
+    comment[5].forEach(index);
+  }
+  comments.forEach(index);
+
+  return comments.filter(function(comment) {
+    if (comment[6] != native_service) {
+      return true;
+    }
+    var native_comment = native_comments[comment[2]];
+    var parent = native_comment.parent;
+    if (!parent) {
+      return true;
+    }
+    var found = by_key[parent.service + "/" +
+                       (parent.service == native_service ? "jt-" : "") +
+                       parent.id];
+    native_comment.detached = !found && parent.service != native_service;
+    if (found) {
+      found[5].push(comment);
+    }
+    return !found;
+  });
+}
+
+// Deleted comments are only worth showing if there's something under them:
+// replies, their own reply that's waiting for review, or one being written.
+function drop_deleted(comments) {
+  return comments.filter(function(comment) {
+    comment[5] = drop_deleted(comment[5]);
+    var native_comment = comment[6] == native_service &&
+        native_comments[comment[2]];
+    return !native_comment || native_comment.uid || comment[5].length ||
+      writing_reply_to(comment[2]) ||
+      (me.held && me.held.parent &&
+       me.held.parent.service == native_service &&
+       me.held.parent.id == native_comment.id);
+  });
+}
+
+function pull_native_comments(callback) {
+  // no-cache means revalidate, so people see their own comment immediately.
+  fetch("/comments/data/" + native_slug + ".json", {cache: "no-cache"})
+    .then(function(response) { return response.json(); })
+    .then(function(comments) {
+      native_comments = {};
+      gotComments(native_service, comments.map(function(comment) {
+        var anchor = "jt-" + comment.id;
+        native_comments[anchor] = comment;
+        return [escape_html(comment.name), "#" + anchor, anchor, comment.html,
+                comment.ts, []];
+      }));
+      if (callback) {
+        callback();
+      }
+    });
+}
+
+// Calls back with the response, which has .error if anything went wrong.
+function comments_api(path, data, callback) {
+  fetch("/comments/" + path, {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(data)
+  }).then(function(response) {
+    return response.json();
+  }).catch(function() {
+    return {error: "Couldn't reach the server."};
+  }).then(callback);
+}
+
+function pull_me(callback) {
+  if (document.cookie.indexOf("jt_commenter=1") == -1) {
+    callback();  // not logged in, so don't bother the server
+    return;
+  }
+  fetch("/comments/me")
+    .then(function(response) { return response.json(); })
+    .catch(function() { return {}; })
+    .then(function(response) {
+      me = response;
+      callback();
+    });
+}
+
+// Drafts survive closing the tab, and anything going wrong.  Each post has a
+// hash from what's being replied to ("" for the top of the page) to its draft.
+function load_drafts() {
+  try {
+    return JSON.parse(localStorage.getItem("jt_drafts:" + native_slug)) || {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function save_draft(parent, draft) {
+  var drafts = load_drafts();
+  var key = parent ? parent.anchor : "";
+  if (draft) {
+    drafts[key] = draft;
+  } else {
+    delete drafts[key];
+  }
+  try {
+    localStorage.setItem("jt_drafts:" + native_slug, JSON.stringify(drafts));
+  } catch (e) {
+    // Private browsing or full; drafts are only a convenience.
+  }
+}
+
+// Remember which form they were using, to bring them back to it.
+function log_in(parent) {
+  try {
+    sessionStorage.setItem("jt_login", JSON.stringify(
+      {slug: native_slug, parent: parent}));
+  } catch (e) {
+    // They'll have to find their place again.
+  }
+  window.location = "/comments/login?post=" + encodeURIComponent(native_slug);
+}
+
+// If they've just logged in, which form they were using.
+function take_login() {
+  try {
+    var login = JSON.parse(sessionStorage.getItem("jt_login"));
+    sessionStorage.removeItem("jt_login");
+    return login && login.slug == native_slug && me.uid ? login : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function make_element(tag, properties, children) {
+  var element = document.createElement(tag);
+  for (var key in properties) {
+    element[key] = properties[key];
+  }
+  (children || []).forEach(function(child) {
+    element.append(child);
+  });
+  return element;
+}
+
+// parent is null, or {service, id, anchor, name, service_name, link}
+// draft is null, or {text, started}
+function make_comment_form(parent, draft) {
+  var started = draft ? draft.started : Date.now();
+  // The server only holds one comment per person.  While that's waiting don't
+  // invite them to write another, but do keep showing anything they've started.
+  var can_write = me.uid && (!me.held || (draft && draft.text.trim()));
+
+  var text = make_element("textarea", {
+    rows: 6, maxLength: 10000, value: draft ? draft.text : ""});
+  text.setAttribute("aria-label", parent ? "Reply" : "Comment");
+  var notify = make_element("input", {type: "checkbox", checked: me.notify});
+  // Hidden from people; bots fill it in.
+  var website = make_element("input", {
+    name: "website", tabIndex: -1, autocomplete: "off"});
+  var trap = make_element("div", {className: "commenttrap"}, [website]);
+  trap.setAttribute("aria-hidden", "true");
+  var submit = make_element("button", {
+    textContent: me.uid ? "Post" : "Log in with Google to " +
+      (parent ? "reply" : "comment"), disabled: !!me.held});
+  var message = make_element("p", {className: "commentmessage"});
+  message.setAttribute("role", "status");
+
+  var log_out_link = make_element("small", {}, [make_element("a", {
+    href: "#", textContent: "log out", onclick: log_out})]);
+
+  var parts = [];
+  if (parent && parent.service != native_service) {
+    parts.push(make_element("small", {}, [
+      "If you want " + parent.name + " to see this, reply ",
+      make_element("a", {href: parent.link, textContent: "on " +
+                         parent.service_name}),
+      " instead."]));
+  }
+  if (can_write) {
+    parts.push(
+      text, trap,
+      make_element("div", {}, ["Posting as " + me.name + " ", log_out_link]),
+      make_element("div", {}, [make_element("label", {}, [
+        notify, " email me about replies"])]));
+    if (me.held) {
+      parts.push(make_element("div", {}, [make_element("small", {}, [
+        "Your first comment is still waiting for review.  Once it's " +
+        "approved you can post this; until then it's saved in this browser."
+      ])]));
+    } else if (!me.approved) {
+      parts.push(make_element("div", {}, [make_element("small", {}, [
+        "Since you haven't commented before, your comment will be held for " +
+        "review before it shows up.  I usually get to these within a day."
+      ])]));
+    }
+  } else if (me.uid) {
+    parts.push(make_element("div", {}, [make_element("small", {}, [
+      "Your first comment is still waiting for review; once it's approved " +
+      "you can post more. ", log_out_link])]));
+  }
+  if (can_write || !me.uid) {
+    parts.push(submit, " ");
+  }
+  if (parent) {
+    parts.push(make_element("button", {
+      type: "button", textContent: "Close", onclick: function() {
+        // Any draft is still saved, for if they reopen it.
+        delete reply_forms[parent.anchor];
+        redrawComments();
+      }}), " ");
+  }
+  parts.push(message);
+
+  function remember() {
+    save_draft(parent, text.value.trim() ? {
+      parent: parent, text: text.value, started: started} : null);
+  }
+
+  var element = make_element("form", {
+    className: "commentform",
+    oninput: remember,
+    onsubmit: function() {
+      if (!me.uid) {
+        log_in(parent);
+        return false;
+      }
+      remember();
+      submit.disabled = true;
+      message.textContent = "Posting...";
+      comments_api("post", {
+        slug: native_slug,
+        parent: parent && {service: parent.service, id: parent.id},
+        text: text.value,
+        notify: notify.checked,
+        website: website.value,
+        seconds: (Date.now() - started) / 1000
+      }, function(response) {
+        submit.disabled = false;
+        if (response.error) {
+          message.textContent = response.error;
+          return;
+        }
+        save_draft(parent, null);
+        if (parent) {
+          delete reply_forms[parent.anchor];
+        } else {
+          top_form = null;
+        }
+        pull_me(function() {
+          remake_comment_forms();
+          pull_native_comments(function() {
+            var posted = document.getElementById("jt-" + response.id);
+            if (posted) {
+              posted.className += " highlighted";
+            } else {
+              posted = document.getElementById("comment-held");
+            }
+            if (posted) {
+              posted.scrollIntoView({block: "nearest"});
+            }
+          });
+        });
+      });
+      return false;
+    }}, parts);
+
+  return {element: element, text: text, parent: parent, started: started};
+}
+
+// What the forms look like depends on who's logged in, so make them again when
+// that changes, keeping what's been written.
+function remake_comment_forms() {
+  function remake(form) {
+    return make_comment_form(form.parent, {
+      text: form.text.value, started: form.started});
+  }
+  top_form = top_form ? remake(top_form) :
+    make_comment_form(null, load_drafts()[""]);
+  for (var anchor in reply_forms) {
+    reply_forms[anchor] = remake(reply_forms[anchor]);
+  }
+  redrawComments();
+}
+
+function open_reply_form(parent) {
+  if (!reply_forms[parent.anchor]) {
+    reply_forms[parent.anchor] = make_comment_form(
+      parent, load_drafts()[parent.anchor]);
+    redrawComments();
+  }
+  reply_forms[parent.anchor].text.focus();
+}
+
+function log_out() {
+  comments_api("logout", {}, function() {
+    me = {};
+    reply_forms = {};  // any drafts are still saved for when they're back
+    remake_comment_forms();
+  });
+  return false;
+}
+
+// Comments get redrawn whenever a service responds, which can be while
+// someone is typing.  We move the same forms into the new page, so what's in
+// them is safe, but we need to put the cursor back.
+function save_form_focus() {
+  var active = document.activeElement;
+  if (!active || !active.closest(".commentform")) {
+    return null;
+  }
+  return {element: active, start: active.selectionStart,
+          end: active.selectionEnd, scroll: active.scrollTop};
+}
+
+// Their comment that's waiting for review goes where it will be once it's
+// approved, if it's a reply, and otherwise at the top.
+function place_held_comment(top, held) {
+  var element = make_element("div", {id: "comment-held", className: "comment"}, [
+    make_element("b", {textContent: held.name}),
+    " (" + friendly_ts(held.ts) + "): ",
+    make_element("small", {}, [make_element("i", {
+      textContent: "only you can see this until it's been reviewed"})]),
+    make_element("div", {innerHTML: held.html})]);
+  var parent = held.parent && document.getElementById(
+    (held.parent.service == native_service ? "jt-" : "") + held.parent.id);
+  if (!parent) {
+    top.append(element);
+    return;
+  }
+  var replies = parent.nextElementSibling;
+  if (!replies || !replies.classList.contains("comment-thread")) {
+    replies = make_element("div", {className: "comment-thread"});
+    parent.after(replies);
+  }
+  replies.append(element);
+}
+
+function place_comment_forms(d, focus) {
+  if (!top_form) {
+    return;
+  }
+  var top = make_element("div", {}, [top_form.element]);
+  d.prepend(top);
+
+  if (me.held && me.held.slug == native_slug) {
+    place_held_comment(top, me.held);
+  }
+  for (var anchor in reply_forms) {
+    var form = reply_forms[anchor];
+    var target = document.getElementById(anchor);
+    if (target) {
+      target.append(form.element);
+    } else if (all_comments[form.parent.service_name]) {
+      // What they're replying to has gone away.  Don't lose what they wrote.
+      top.append(make_element("div", {}, [
+        "Your reply to " + form.parent.name + ", whose comment is gone:",
+        form.element]));
+    }  // otherwise it's still loading
+  }
+  if (focus) {
+    focus.element.focus({preventScroll: true});
+    if (typeof focus.start == "number") {
+      focus.element.setSelectionRange(focus.start, focus.end);
+    }
+    focus.element.scrollTop = focus.scroll;
+  }
+  if (form_to_show) {
+    form_to_show.element.scrollIntoView({block: "center"});
+    form_to_show.text.focus({preventScroll: true});
+  }
+}
+
+// After logging in, bring people back to the form they were using.  Loading
+// other comments moves it around, so keep it in view until they do something.
+var form_to_show = null;
+["wheel", "touchstart", "mousedown", "keydown"].forEach(function(type) {
+  window.addEventListener(type, function() {
+    form_to_show = null;
+  }, {passive: true});
+});
+
+function handle_comment_click(e) {
+  var action = e.target.dataset && e.target.dataset.action;
+  if (!action) {
+    return;
+  }
+  e.preventDefault();
+  var element = e.target.closest(".comment");
+  var anchor = element.id;
+  var service_name = element.dataset.service;
+  var comment = native_comments[anchor];
+  if (action == "reply") {
+    var name = element.querySelector("a, b");
+    open_reply_form({
+      service: service_ids[service_name] || service_name,
+      id: comment ? comment.id : anchor,
+      anchor: anchor,
+      name: comment ? comment.name : name.textContent,
+      service_name: service_name,
+      link: comment ? "#" + anchor : name.href});
+    return;
+  }
+
+  var data = {slug: native_slug, id: comment.id};
+  var question = "Delete this comment?";
+  if (action == "ban") {
+    data = {uid: comment.uid};
+    question = "Ban " + comment.name + " and hide all their comments?";
+  }
+  if (confirm(question)) {
+    comments_api(action, data, function(response) {
+      if (response.error) {
+        alert(response.error);
+      }
+      pull_native_comments();
+    });
+  }
+}
+
+function setupNativeComments(slug) {
+  native_slug = slug;
+  document.getElementById("comments").addEventListener(
+    "click", handle_comment_click);
+  pull_me(function() {
+    var login = take_login();
+    var drafts = load_drafts();
+    top_form = make_comment_form(null, drafts[""]);
+    if (me.uid) {
+      for (var anchor in drafts) {
+        if (anchor) {
+          reply_forms[anchor] = make_comment_form(
+            drafts[anchor].parent, drafts[anchor]);
+        }
+      }
+    }
+    if (login) {
+      var parent = login.parent;
+      if (parent && !reply_forms[parent.anchor]) {
+        reply_forms[parent.anchor] = make_comment_form(parent, null);
+      }
+      form_to_show = parent ? reply_forms[parent.anchor] : top_form;
+    }
+    redrawComments();
+    pull_native_comments();
   });
 }
