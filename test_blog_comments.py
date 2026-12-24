@@ -465,6 +465,55 @@ class BlogCommentsTest(unittest.TestCase):
         self.assertEqual(sum(m["To"] != ADMIN for m in self.mail),
                          bc.MAX_REPLY_EMAILS_PER_DAY)
 
+    def test_editing(self):
+        alice, bob = self.approved("Alice"), self.approved("Bob")
+        i = alice.post("SECRET")["id"]
+        reply = bob.post("re", parent={"service": "jt", "id": i})["id"]
+        before = public()
+        self.mail.clear()
+
+        def edit(who, text, **kwargs):
+            return who.api("edit", **{
+                "slug": "a-post", "id": i, "text": text, **kwargs})
+        for who in [bob, self.jeff, Person("New"), Person()]:
+            self.assertIn("error", edit(who, "hijacked"))
+        for kwargs in [{"text": " "}, {"text": "x" * 10001}, {"id": "nope"},
+                       {"id": None}, {"slug": "b-post"}, {"slug": "../x"}]:
+            self.assertIn("error", edit(alice, **{"text": "x", **kwargs}))
+        self.assertEqual(edit(alice, "SECRET "), {})  # no change
+        alice.origin = "https://evil.example"
+        self.assertIn("error", edit(alice, "x"))
+        alice.origin = SITE
+        self.assertEqual((public(), self.mail), (before, []))
+
+        self.assertEqual(edit(alice, "<b>new"), {})
+        before[2].update(html="<p>&lt;b&gt;new</p>", edited=True)
+        self.assertEqual(public(), before)
+        self.assertEqual(public()[3]["id"], reply)
+        self.assertEqual([(m["To"], m["Subject"]) for m in self.mail], [
+            (ADMIN, "Edited comment from Alice on A Post")])
+        self.assertIn("<b>new", self.mail[0].get_content())
+        for directory, _, leaves in os.walk(self.dir):
+            for leaf in leaves:
+                with open(os.path.join(directory, leaf)) as inf:
+                    self.assertNotIn("SECRET", inf.read(), leaf)
+
+        for n in range(bc.MAX_EDITS_PER_DAY - 1):
+            self.assertEqual(edit(alice, "edit %s" % n), {})
+        self.assertIn("one day", edit(alice, "too many")["error"])
+        self.admin.moderate("ban", alice.uid)
+        self.assertIn("can't comment", edit(alice, "banned")["error"])
+        self.unban(self.admin, alice.uid)
+        alice.api("delete", slug="a-post", id=i)
+        self.assertIn("No such", edit(alice, "back again")["error"])
+        self.assertFalse(public()[2]["edited"])
+
+        mine = self.jeff.post("typo")["id"]
+        self.mail.clear()
+        self.assertEqual(edit(self.jeff, "fixed", id=mine), {})
+        self.assertEqual(public()[-1]["html"], "<p>fixed</p>")
+        self.assertEqual(self.mail, [])
+
     def test_deleting(self):
         alice, bob = self.approved("Alice"), self.approved("Bob")
         parent = public()[0]["id"]

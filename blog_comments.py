@@ -54,6 +54,7 @@ MAX_BODY = 100000
 MAX_HELD = 500
 HELD_DAYS = 30
 MAX_POSTS_PER_DAY = 30
+MAX_EDITS_PER_DAY = 50
 MAX_REPLY_EMAILS_PER_DAY = 20
 MIN_SECONDS_TO_WRITE = 3
 REVIEW_EMAIL_SECONDS = 3 * 60 * 60
@@ -171,6 +172,11 @@ def read_comments(slug):
         return {}
 
 
+def write_comments(slug, comments):
+    write_file(state_path("posts", slug + ".jsonl"), "".join(
+        json.dumps(comment) + "\n" for comment in comments.values()))
+
+
 def delete_comment(slug, comment_id):
     """Really forget what it said and who said it.  All that's left is where
     it was, so replies stay in the right place.  Caller holds the lock."""
@@ -180,8 +186,7 @@ def delete_comment(slug, comment_id):
         "id": old["id"], "uid": "", "name": "", "ts": old["ts"],
         "parent": old["parent"] and dict(old["parent"], excerpt=""),
         "text": "", "deleted": True}
-    write_file(state_path("posts", slug + ".jsonl"), "".join(
-        json.dumps(comment) + "\n" for comment in comments.values()))
+    write_comments(slug, comments)
 
 
 def all_slugs():
@@ -262,6 +267,7 @@ def regenerate(slug):
             "parent": parent and {
                 k: v for k, v in parent.items() if k != "excerpt"},
             "ts": comment["ts"],
+            "edited": not deleted and comment.get("edited", False),
             "uid": "" if deleted else comment["uid"],
             "name": "[deleted]" if deleted else comment["name"],
             "author": not deleted and comment["name"] == config["admin_name"],
@@ -853,6 +859,48 @@ def handle_post(request):
                           "id": comment["id"]})
 
 
+def handle_edit(request):
+    """Change your own published comment.  Like deleting, this doesn't keep
+    what it used to say."""
+    request.check_origin()
+    check_open(request)
+    config = request.config
+    uid = request.require_user()["id"]
+    data = request.json()
+    slug = data.get("slug")
+    title = post_info(config, slug)["title"]
+    text = clean_text(data.get("text", ""))
+    with lock():
+        user = load_user(uid)
+        if user["status"] != "approved":
+            raise UserError("You can't comment here.", "403 Forbidden")
+        comments = read_comments(slug)
+        comment = comments.get(data.get("id"))
+        if not comment or comment.get("deleted"):
+            raise UserError("No such comment.")
+        if comment["uid"] != uid:
+            raise UserError("Not allowed.", "403 Forbidden")
+        if text_to_html(text) == text_to_html(comment["text"]):
+            return json_response({})
+        admin = is_admin(config, user)
+        if not admin and not under_daily_limit(
+                user, "edited", MAX_EDITS_PER_DAY):
+            raise UserError("That's a lot of edits for one day; please "
+                            "come back tomorrow.", "429 Too Many Requests")
+        comment["text"] = text
+        comment["edited"] = True
+        write_comments(slug, comments)
+        regenerate(slug)
+    if not admin:
+        # Otherwise something harmless could quietly turn into spam.
+        send_mail(
+            config, config["admin_email"],
+            "Edited comment from %s on %s" % (comment["name"], title),
+            "%s\n\n-- \n%s\n" % (
+                text, comment_url(config, slug, comment["id"])))
+    return json_response({})
+
+
 def handle_delete(request):
     request.check_origin()
     user = request.require_user()
@@ -1188,6 +1236,7 @@ HANDLERS = {
     ("GET", "/comments/unsubscribe"): handle_unsubscribe,
     ("POST", "/comments/logout"): handle_logout,
     ("POST", "/comments/post"): handle_post,
+    ("POST", "/comments/edit"): handle_edit,
     ("POST", "/comments/delete"): handle_delete,
     ("POST", "/comments/unsubscribe"): handle_unsubscribe,
 }

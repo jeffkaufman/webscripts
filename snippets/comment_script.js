@@ -443,6 +443,7 @@ var service_ids = {};      // "hacker news" -> "hn"
 var me = {};               // who's logged in, if anyone
 var top_form = null;       // always there, once we know who's logged in
 var reply_forms = {};      // anchor of parent -> open reply form
+var edit_forms = {};       // anchor of comment -> open form for editing it
 
 function escape_html(s) {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -452,7 +453,7 @@ function escape_html(s) {
 function native_header(anchor, name, ts) {
   var comment = native_comments[anchor];
   var h = "<b>" + name + "</b> (" + (comment.author ? "author, " : "") +
-      friendly_ts(ts) + "):";
+      friendly_ts(ts) + (comment.edited ? ", edited" : "") + "):";
   if (comment.detached) {
     // We couldn't find what this is replying to, so say what it was.
     var parent_name = escape_html(comment.parent.name);
@@ -477,7 +478,7 @@ function comment_actions(anchor, service) {
   }
   var actions = ["reply"];
   if (comment && comment.uid && comment.uid == me.uid) {
-    actions.push("delete");
+    actions.push("edit", "delete");
   }
   var h = actions.map(function(action) {
     return " <a href='#' class=commentaction data-action=" + action + ">" +
@@ -764,6 +765,62 @@ function make_comment_form(parent, draft) {
   return {element: element, text: text, parent: parent, started: started};
 }
 
+// The server makes comments' html from plain text; this gets the text back.
+function native_comment_text(comment) {
+  var element = make_element("div", {innerHTML: comment.html});
+  element.querySelectorAll("br").forEach(function(br) {
+    br.replaceWith("\n");
+  });
+  return Array.from(element.children).map(function(paragraph) {
+    return paragraph.textContent;
+  }).join("\n\n");
+}
+
+function open_edit_form(anchor) {
+  if (!edit_forms[anchor]) {
+    edit_forms[anchor] = make_edit_form(anchor);
+    redrawComments();
+  }
+  edit_forms[anchor].text.focus();
+}
+
+function make_edit_form(anchor) {
+  var comment = native_comments[anchor];
+  var text = make_element("textarea", {
+    rows: 6, maxLength: 10000, value: native_comment_text(comment)});
+  text.setAttribute("aria-label", "Edit comment");
+  var submit = make_element("button", {textContent: "Save"});
+  var message = make_element("p", {className: "commentmessage"});
+  message.setAttribute("role", "status");
+
+  function close() {
+    delete edit_forms[anchor];
+    redrawComments();
+  }
+
+  var element = make_element("form", {
+    className: "commentform",
+    onsubmit: function() {
+      submit.disabled = true;
+      message.textContent = "Saving...";
+      comments_api("edit", {
+        slug: native_slug, id: comment.id, text: text.value
+      }, function(response) {
+        submit.disabled = false;
+        message.textContent = response.error || "";
+        if (!response.error) {
+          pull_native_comments(close);
+        }
+      });
+      return false;
+    }}, [
+      text, submit, " ",
+      make_element("button", {
+        type: "button", textContent: "Cancel", onclick: close}),
+      message]);
+  return {element: element, text: text};
+}
+
 // What the forms look like depends on who's logged in, so make them again when
 // that changes, keeping what's been written.
 function remake_comment_forms() {
@@ -791,6 +848,7 @@ function open_reply_form(parent) {
 function log_out() {
   comments_api("logout", {}, function() {
     me = {};
+    edit_forms = {};
     reply_forms = {};  // any drafts are still saved for when they're back
     remake_comment_forms();
   });
@@ -841,6 +899,14 @@ function place_comment_forms(d, focus) {
 
   if (me.held && me.held.slug == native_slug) {
     place_held_comment(top, me.held);
+  }
+  for (var anchor in edit_forms) {
+    var comment = document.getElementById(anchor);
+    if (comment) {
+      // In place of what it says now.
+      comment.querySelector(":scope > div").replaceWith(
+        edit_forms[anchor].element);
+    }
   }
   for (var anchor in reply_forms) {
     var form = reply_forms[anchor];
@@ -898,7 +964,13 @@ function handle_comment_click(e) {
     return;
   }
 
+  if (action == "edit") {
+    open_edit_form(anchor);
+    return;
+  }
+
   if (confirm("Delete this comment?")) {
+    delete edit_forms[anchor];
     comments_api("delete", {
       slug: native_slug, id: comment.id
     }, function(response) {
