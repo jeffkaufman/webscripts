@@ -1,5 +1,4 @@
 #!/usr/bin/env python
-import cgi
 import traceback
 import re
 import urllib.request, urllib.parse, urllib.error
