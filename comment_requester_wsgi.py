@@ -507,14 +507,22 @@ def cacher(cache_only, fn, service, arg):
         # Fall back to pulling from the service.  Ideally we could
         # serve stale data while kicking off a background thread, but
         # we're not that sophisticated.
-        fn_value = fn(arg)
-
-        # Save a backup.  We don't use these, but they'll be nice to
-        # have if something goes wrong.
-        if fn_value:  # Don't bother saving [].
-            with open(archive_fn + ".save", "w") as outf:
-                outf.write(json.dumps(fn_value))
-                outf.write("\n")
+        save_fn = archive_fn + ".save"
+        try:
+            fn_value = fn(arg)
+        except Exception:
+            # The service is down or blocking us: serve the comments we got
+            # last time it worked, if any.
+            if not os.path.exists(save_fn):
+                raise
+            with open(save_fn) as inf:
+                fn_value = json.loads(inf.read())
+        else:
+            # Save a backup, for when pulling from the service fails.
+            if fn_value:  # Don't bother saving [].
+                with open(save_fn, "w") as outf:
+                    outf.write(json.dumps(fn_value))
+                    outf.write("\n")
 
     fn_value = sanitize_comments(fn_value)
     mc.set(key, json.dumps([time.time(), fn_value]))
