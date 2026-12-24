@@ -393,6 +393,11 @@ class Post:
       if '/' not in tag:
         continue
       service, token = tag.split('/', 1)
+      if self.published and re.search(r'\s', token):
+        # Usually a missing comma.  A newline here would be a syntax error in
+        # the comment script, and then no comments load at all.
+        raise Exception('Whitespace in tag %r on %r: missing comma?' % (
+          tag, title))
       if service == 'g+':
         services.append((1, 'google plus', 'gp',
                          'https://plus.google.com/%s/posts/%s' % (
