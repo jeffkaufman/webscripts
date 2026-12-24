@@ -68,7 +68,7 @@ SLUG_RE = re.compile(r"[a-zA-Z0-9_.-]{1,200}\Z")
 PARENT_ID_RE = re.compile(r"[\w.:/@=-]{1,200}\Z")
 ID_RE = re.compile(r"[a-f0-9]{1,64}\Z")
 ADMIN_PATH_RE = re.compile(
-    r"/(review|banned|moderate\?post=[a-zA-Z0-9_.-]+&id=[a-f0-9]+)?\Z")
+    r"/(review|recent|banned|moderate\?post=[a-zA-Z0-9_.-]+&id=[a-f0-9]+)?\Z")
 
 
 class UserError(Exception):
@@ -347,10 +347,14 @@ def unsubscribe_url(config, uid, comment_id=""):
         config["site"], urllib.parse.urlencode(query))
 
 
+def comment_url(config, slug, comment_id):
+    return "%s/p/%s#jt-%s" % (config["site"], slug, comment_id)
+
+
 def notify(config, slug, comment, admin_knows=False):
     """Tell the people who should hear about a newly published comment."""
     title = post_info(config, slug)["title"]
-    link = "%s/p/%s#jt-%s" % (config["site"], slug, comment["id"])
+    link = comment_url(config, slug, comment["id"])
     author = load_user(comment["uid"])
 
     if not admin_knows and not is_admin(config, author):
@@ -958,8 +962,41 @@ def handle_index(request):
                  if leaf.endswith(".json"))
     return page("Comments", """
 <p><a href="/review">Comments to review</a> (%s)
+<p><a href="/recent">Recent comments</a>
 <p><a href="/banned">Banned people</a> (%s)""" % (
         len(load_held()), banned))
+
+
+def post_link(config, slug):
+    # The full url, because posts aren't on the admin site.
+    return '<a href="%s">%s</a>' % (
+        html.escape("%s/p/%s" % (config["site"], slug)), html.escape(slug))
+
+
+@admin_only
+def handle_recent(request):
+    """Every published comment, newest first."""
+    config = request.config
+    comments = [(slug, comment) for slug in all_slugs()
+                for comment in read_comments(slug).values()
+                if not comment.get("deleted")]
+    comments.sort(key=lambda x: x[1]["ts"], reverse=True)
+    users = {uid: load_user(uid) for uid in {c["uid"] for _, c in comments}}
+    posts = read_json(config["posts_file"], {})
+    out = []
+    for slug, comment in comments:
+        user = users[comment["uid"]]
+        out.append("""<div class=held>
+<div class=context>%s: <a href="%s">%s on %s</a>%s</div>
+%s</div>""" % (
+            time.strftime("%Y-%m-%d", time.gmtime(comment["ts"])),
+            html.escape(comment_url(config, slug, comment["id"])),
+            html.escape(comment["name"]),
+            html.escape(posts.get(slug, {}).get("title", slug)),
+            " (hidden: banned)" if user and user["status"] == "banned"
+            else "",
+            html.escape(excerpt(comment["text"]))))
+    return page("Recent comments", "\n".join(out) or "<p>None yet.")
 
 
 @admin_only
@@ -987,9 +1024,9 @@ def handle_banned(request):
     for user in banned:
         held = read_json(state_path("banned", user["id"] + ".json"))
         comments = "".join(
-            """<div class=context>%s on <a href="/p/%s">%s</a>%s</div>%s"""
+            """<div class=context>%s on %s%s</div>%s"""
             % (time.strftime("%Y-%m-%d", time.gmtime(c["ts"])),
-               html.escape(c["slug"]), html.escape(c["slug"]), note,
+               post_link(request.config, c["slug"]), note,
                text_to_html(c["text"]))
             for note, group in [(", never published", [held] if held else []),
                                 ("", published[user["id"]])]
@@ -1057,8 +1094,7 @@ def handle_review(request):
     for comment in sorted(load_held(), key=review_order):
         user = load_user(comment["uid"]) or {"email": "?"}
         parent = comment["parent"]
-        context = 'on <a href="/p/%s">%s</a>' % (
-            html.escape(comment["slug"]), html.escape(comment["slug"]))
+        context = "on " + post_link(request.config, comment["slug"])
         if parent and parent["service"] == "jt":
             original = read_comments(comment["slug"])[parent["id"]]
             parent = {"name": original["name"] or "[deleted]",
@@ -1073,14 +1109,15 @@ def handle_review(request):
 <div class=context>%s</div>
 %s</div>""" % (key, html.escape(comment["name"]), html.escape(user["email"]),
                key, context, text_to_html(comment["text"])))
-    banned_link = '<p><a href="/banned">Banned people</a>'
+    links = ('<p><a href="/recent">Recent comments</a>'
+             '<p><a href="/banned">Banned people</a>')
     if not out:
-        return page("Comments to review", "<p>Nothing waiting." + banned_link)
+        return page("Comments to review", "<p>Nothing waiting." + links)
     return page("Comments to review (%s)" % len(out), """
 <form method=post action="/review">
 %s
 %s
-</form>""" % ("\n".join(out), REVIEW_BUTTONS) + banned_link)
+</form>""" % ("\n".join(out), REVIEW_BUTTONS) + links)
 
 
 def finish_review(request):
@@ -1160,6 +1197,7 @@ ADMIN_HANDLERS = {
     ("GET", "/login"): handle_login,
     ("GET", "/callback"): handle_callback,
     ("GET", "/review"): handle_review,
+    ("GET", "/recent"): handle_recent,
     ("GET", "/banned"): handle_banned,
     ("GET", "/moderate"): handle_moderate,
     ("POST", "/review"): handle_review,

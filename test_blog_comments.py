@@ -196,7 +196,7 @@ class BlogCommentsTest(unittest.TestCase):
                 "__Host-jt_admin_session": self.jeff.cookies["jt_session"]}]:
             who = Person(site=ADMIN_SITE)
             who.cookies = dict(cookies)
-            for path in ["/", "/review", "/banned",
+            for path in ["/", "/review", "/recent", "/banned",
                          "/moderate?post=a-post&id=" + theirs]:
                 response = who.request("GET", path)
                 self.assertEqual(response.status, "303 See Other")
@@ -281,7 +281,7 @@ class BlogCommentsTest(unittest.TestCase):
         self.assertIn('/review">Comments to review</a> (1)', index)
         self.assertIn('/banned">Banned people</a> (0)', index)
         stranger = Person(site=ADMIN_SITE)
-        for path in ["/", "/review", "/banned",
+        for path in ["/", "/review", "/recent", "/banned",
                      "/moderate?post=a-post&id=abc"]:
             self.assertEqual(self.admin.request("GET", path).status, "200 OK")
             login = dict(stranger.request("GET", path).headers)["Location"]
@@ -294,8 +294,47 @@ class BlogCommentsTest(unittest.TestCase):
             self.assertEqual(stranger.request(
                 "GET", "/login?to=" + urllib.parse.quote(bad)).status[:3],
                              "400", bad)
-        for path in ["/", "/review", "/banned", "/moderate"]:
+        for path in ["/", "/review", "/recent", "/banned", "/moderate"]:
             self.assertEqual(self.jeff.request("GET", path).status[:3], "404")
+
+    def test_recent(self):
+        def recent():
+            return self.admin.request("GET", "/recent").body.decode()
+        self.assertIn("None yet", recent())
+        now = time.time()
+        with mock.patch.object(bc.time, "time", side_effect=lambda: now):
+            alice = self.approved("Alice")
+            bob = self.approved("Bob")
+            for text, slug in [("<b>2", "b-post"), ("three", "a-post")]:
+                now += 60
+                alice.post(text, slug=slug)
+            now += 60
+            gone = alice.post("oops")["id"]
+            alice.api("delete", slug="a-post", id=gone)
+            now += 60
+            newest = bob.post("four")["id"]
+            Person("Eve").post("unreviewed")
+        shown = recent()
+        order = [shown.index(x) for x in [
+            "four", "three", "&lt;b&gt;2", "first"]]
+        self.assertEqual(order, sorted(order))
+        self.assertIn('<a href="%s/p/a-post#jt-%s">Bob on A Post</a>' % (
+            SITE, newest), shown)
+        for missing in ["oops", "deleted", "unreviewed", "hidden", "<b>"]:
+            self.assertNotIn(missing, shown)
+        self.admin.moderate("ban", bob.uid)
+        self.assertEqual(recent().count("(hidden: banned)"), 2)
+
+    def test_admin_pages_link_to_posts(self):
+        self.approved("Alice")
+        self.admin.moderate("ban", public()[0]["uid"])
+        Person("Eve").post("rude")
+        for path in ["/review", "/banned"]:
+            page = self.admin.request("GET", path).body.decode()
+            self.assertIn('<a href="%s/p/a-post">' % SITE, page)
+            self.assertNotIn('"/p/', page)
+        self.assertIn('"/recent"', self.admin.request(
+            "GET", "/review").body.decode())
 
     def test_ban_from_review_keeps_comment(self):
         eve = Person("Eve")
