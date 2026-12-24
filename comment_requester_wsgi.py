@@ -127,98 +127,45 @@ def pull_reddit_style_json(url):
             for raw_comment in raw_comments]
 
 
-class HnHtmlParser(HTMLParser):
+class HnTextSanitizer(HTMLParser):
+    """Pass through only the tags HN uses in comments, escaping the rest."""
+    SIMPLE_TAGS = ("p", "i", "pre", "code")
+
     def __init__(self):
         HTMLParser.__init__(self)
-        self.state = "initial"
-        self.comments = []
-        self.current_text = []
-
-    def get_attr(self, attrs, key):
-        for k, v in attrs:
-            if k == key:
-                return v
-        return None
-
-    def has_class(self, attrs, cls):
-        value = self.get_attr(attrs, "class")
-        return value and cls in value
+        self.out = []
 
     def handle_starttag(self, tag, attrs):
-        if self.state == "initial" and tag == "table" and self.has_class(attrs, "comment-tree"):
-            self.state = "comments"
-        elif self.state == "comments" and tag == "tr" and self.has_class(attrs, "comtr"):
-            self.current_id = self.get_attr(attrs, "id")
-            self.state = "need-indent"
-        elif self.state == "need-indent" and tag == "img":
-            self.current_indent = self.get_attr(attrs, "width")
-            self.state = "need-user"
-        elif self.state == "need-user" and tag == "a" and self.has_class(attrs, "hnuser"):
-            self.current_user_link = self.get_attr(attrs, "href")
-            self.state = "need-user-name"
-        elif self.state == "need-age-span" and tag == "span" and self.has_class(attrs, "age"):
-            # title is e.g. "2025-05-18T12:51:17 1747572677" — second token is unix epoch
-            self.current_ts = int(self.get_attr(attrs, "title").split()[1])
-            self.state = "need-comment-div"
-        elif self.state == "need-comment-div" and tag == "div" and self.has_class(attrs, "commtext"):
-            self.state = "need-comment"
-            self.current_text = ""
-        elif self.state == "need-comment" and tag == "i":
-            self.current_text += " <i>"
-        elif self.state == "need-comment" and tag == "a":
-            self.current_text += ' <a href="%s">' % html.escape(self.get_attr(attrs, "href"), quote=True)
-        elif self.state == "need-comment" and tag == "p":
-            self.current_text += "<p>"
-        elif self.state == "need-comment" and tag == "div":
-            self.current_indent = int(self.current_indent)
-            if self.current_indent % 40 != 0:
-                raise RuntimeException("bad hn indent: %s" % self.current_indent)
-
-            self.current_indent = self.current_indent // 40
-
-            self.comments.append((self.current_indent,
-                                  self.current_id,
-                                  self.current_user_link,
-                                  self.current_user_name,
-                                  self.current_ts,
-                                  self.current_text))
-            self.current_text = ""
-            self.state = "comments"
-
+        if tag in self.SIMPLE_TAGS:
+            self.out.append("<%s>" % tag)
+        elif tag == "a":
+            href = dict(attrs).get("href") or ""
+            if not re.match("https?://", href):
+                href = ""
+            self.out.append('<a rel="nofollow" href="%s">' % html.escape(
+                href, quote=True))
 
     def handle_endtag(self, tag):
-        if self.state == "need-comment" and tag == "i":
-            self.current_text += "</i> "
-        elif self.state == "need-comment" and tag == "a":
-            self.current_text += "</a> "
+        if tag in self.SIMPLE_TAGS or tag == "a":
+            self.out.append("</%s>" % tag)
 
     def handle_data(self, data):
-        if self.state == "need-user-name":
-            self.current_user_name = data
-            self.state = "need-age-span"
-        elif self.state == "need-comment":
-            data = data.strip()
-            if data:
-                self.current_text += html.escape(data, quote=True)
+        self.out.append(html.escape(data, quote=True))
 
-def pull_hn_comments(url):
-  parser = HnHtmlParser()
-  parser.feed(slurp(url))
+def sanitize_hn_text(text):
+    sanitizer = HnTextSanitizer()
+    sanitizer.feed(text)
+    sanitizer.close()
+    return "".join(sanitizer.out)
 
-  threaded_comments = []
-  for indent, current_id, user_link, user_name, ts, text in parser.comments:
-      append_to = threaded_comments
-      for i in range(indent):
-          # find the last comment in the list, prepare to append to its comment section
-          append_to = append_to[-1][-1]
-      append_to.append([
-          user_name,
-          "https://news.ycombinator.com/item?id=%s" % current_id,
-          "hn-%s" % current_id,
-          text,
-          ts,
-          []])
-  return threaded_comments
+def parse_hn_comment(item):
+    # Deleted comments have no author or text, but can still have replies.
+    return [html.escape(item["author"] or "[deleted]", quote=True),
+            "https://news.ycombinator.com/item?id=%s" % item["id"],
+            "hn-%s" % item["id"],
+            sanitize_hn_text(item["text"] or "[deleted]"),
+            item["created_at_i"],
+            [parse_hn_comment(child) for child in item["children"]]]
 
 def pull_reddit_style_rss(url):
     def pull_tag(item, tag):
@@ -428,8 +375,13 @@ def service_r(token):
     return pull_reddit_style_json(url)
 
 def service_hn(token):
-  url = "https://news.ycombinator.com/item?id=%s" % token
-  return pull_hn_comments(url)
+    if not re.match('^[0-9]+$', token):
+        return []
+
+    # Use the API instead of scraping HN, whose markup keeps changing.
+    url = "https://hn.algolia.com/api/v1/items/%s" % token
+    return [parse_hn_comment(child)
+            for child in json.loads(slurp(url))["children"]]
 
 def cacher(cache_only, fn, service, arg):
     from pymemcache.client.base import Client
