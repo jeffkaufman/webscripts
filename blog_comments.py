@@ -513,7 +513,8 @@ class Request:
     def cookie(self, name, value, seconds, path="/comments",
                http_only=True):
         c = http.cookies.SimpleCookie()
-        c[name] = urllib.parse.quote(value)
+        # Escape everything, or SimpleCookie adds quotes that we don't expect.
+        c[name] = urllib.parse.quote(value, safe="")
         c[name]["path"] = path
         c[name]["max-age"] = int(seconds)
         c[name]["samesite"] = "Lax"

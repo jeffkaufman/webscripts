@@ -538,8 +538,8 @@ class BlogCommentsTest(unittest.TestCase):
             bc.daily()
             self.assertEqual(subjects(), [])
 
-    def start_login(self, person):
-        response = person.request("GET", "/comments/login?post=a-post")
+    def start_login(self, person, page="a-post"):
+        response = person.request("GET", "/comments/login?post=" + page)
         url = dict(response.headers)["Location"]
         self.assertTrue(url.startswith("https://accounts.google.com/"))
         return dict(urllib.parse.parse_qsl(url.partition("?")[2]))
@@ -565,6 +565,16 @@ class BlogCommentsTest(unittest.TestCase):
                          SITE + "/p/a-post")
         self.assertEqual(json.loads(zed.request(
             "GET", "/comments/me").body)["name"], "Zed")
+
+    def test_google_login_returns_to_page(self):
+        for page in bc.ADMIN_PAGES:
+            zed = Person()
+            sent = self.start_login(zed, page)
+            with self.google_says(nonce=sent["state"]):
+                response = zed.request(
+                    "GET", "/comments/callback?code=c&state=" + sent["state"])
+            self.assertEqual(response.status, "303 See Other", response.body)
+            self.assertEqual(dict(response.headers)["Location"], SITE + page)
 
     def test_google_login_rejects(self):
         for claims in [{"aud": "other"}, {"iss": "https://evil.example"},
