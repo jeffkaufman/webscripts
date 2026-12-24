@@ -23,7 +23,8 @@ directory setgid to a group that can read everything, for backups:
 
 Usage:
   /etc/systemd/system/uwsgi-blog-comments.service runs this in uwsgi, with
-  BLOG_COMMENTS_DIR set, and nginx.conf sends it /comments/ and the admin site
+  BLOG_COMMENTS_DIR set, and nginx.conf sends it /comments/ and the admin site.
+  See blog_comments_setup.md
   BLOG_COMMENTS_DIR=... blog_comments.py daily       # from cron
   BLOG_COMMENTS_DIR=... blog_comments.py regenerate  # rebuild public/
 """
