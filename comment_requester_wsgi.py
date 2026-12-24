@@ -127,43 +127,120 @@ def pull_reddit_style_json(url):
             for raw_comment in raw_comments]
 
 
-class HnTextSanitizer(HTMLParser):
-    """Pass through only the tags HN uses in comments, escaping the rest."""
-    SIMPLE_TAGS = ("p", "i", "pre", "code")
+class CommentSanitizer(HTMLParser):
+    """Rebuild untrusted comment html, keeping only harmless markup.
+
+    Everything we output is something we generated: tags and attributes not
+    listed here are dropped, text is escaped, and tags are balanced so a
+    comment can't affect the page around it.
+    """
+    VOID_TAGS = {"br", "hr", "img"}
+    TAGS = VOID_TAGS | {
+        "a", "b", "blockquote", "code", "div", "em", "figcaption", "figure",
+        "h1", "h2", "h3", "h4", "i", "li", "ol", "p", "pre", "s", "section",
+        "span", "strong", "sub", "sup", "table", "tbody", "td", "th", "thead",
+        "tr", "u", "ul"}
+    ATTRS = {"alt", "aria-hidden", "aria-label", "class", "height", "start",
+             "value", "width"}
+    DROP_CONTENT_TAGS = {"script", "style"}
 
     def __init__(self):
         HTMLParser.__init__(self)
         self.out = []
+        self.open_tags = []
+        self.dropping = False
+
+    def clean_attr(self, tag, k, v):
+        """Returns the value to use, or None to drop the attribute."""
+        v = v or ""
+        if (tag, k) in [("a", "href"), ("img", "src")]:
+            return safe_url(v)
+        if k == "id":  # footnotes link to these
+            return v if re.match("fn[a-zA-Z0-9_-]*$", v) else None
+        if k == "style":  # used in rendering math
+            return None if re.search(r"url|position|[\\@]|/[*]", v, re.I) else v
+        return v if k in self.ATTRS else None
 
     def handle_starttag(self, tag, attrs):
-        if tag in self.SIMPLE_TAGS:
-            self.out.append("<%s>" % tag)
-        elif tag == "a":
-            href = dict(attrs).get("href") or ""
-            if not re.match("https?://", href):
-                href = ""
-            self.out.append('<a rel="nofollow" href="%s">' % html.escape(
-                href, quote=True))
+        if tag in self.DROP_CONTENT_TAGS:
+            self.dropping = True
+        if tag not in self.TAGS:
+            return
+        if tag == "p" and self.open_tags and self.open_tags[-1] == "p":
+            self.handle_endtag("p")  # HN doesn't close these
+
+        cleaned = [(k, self.clean_attr(tag, k, v)) for k, v in attrs]
+        if tag == "a":
+            cleaned.append(("rel", "nofollow"))
+        self.out.append("<%s%s>" % (tag, "".join(
+            ' %s="%s"' % (k, html.escape(v, quote=True))
+            for k, v in cleaned if v is not None)))
+        if tag not in self.VOID_TAGS:
+            self.open_tags.append(tag)
+
+    def handle_startendtag(self, tag, attrs):
+        # Browsers ignore the slash in <b/>, so we do too.
+        self.handle_starttag(tag, attrs)
 
     def handle_endtag(self, tag):
-        if tag in self.SIMPLE_TAGS or tag == "a":
-            self.out.append("</%s>" % tag)
+        if tag in self.DROP_CONTENT_TAGS:
+            self.dropping = False
+        if tag in self.open_tags:
+            while True:
+                open_tag = self.open_tags.pop()
+                self.out.append("</%s>" % open_tag)
+                if open_tag == tag:
+                    break
 
     def handle_data(self, data):
-        self.out.append(html.escape(data, quote=True))
+        if not self.dropping:
+            self.out.append(html.escape(data, quote=True))
 
-def sanitize_hn_text(text):
-    sanitizer = HnTextSanitizer()
-    sanitizer.feed(text)
-    sanitizer.close()
-    return "".join(sanitizer.out)
+    def result(self):
+        self.close()
+        while self.open_tags:
+            self.out.append("</%s>" % self.open_tags.pop())
+        return "".join(self.out)
+
+def safe_url(url):
+    url = url.strip()
+    return url if re.match("(https?://|mailto:|/|#)", url, re.I) else ""
+
+def sanitize_html(untrusted_html):
+    sanitizer = CommentSanitizer()
+    sanitizer.feed(untrusted_html)
+    return sanitizer.result()
+
+def sanitize_comments(comments):
+    """All comments go through here before being cached or served.
+
+    The js on the blog puts these into the page as html, so anything that gets
+    past here can run code on www.jefftk.com.
+    """
+    def no_tags(s):
+        # Some services have already escaped these, so leave '&' alone.
+        return str(s).replace("<", "&lt;").replace(">", "&gt;")
+
+    def for_attribute(s):
+        return no_tags(s).replace('"', "&quot;").replace("'", "&#x27;")
+
+    sanitized = []
+    for name, link, anchor, text, ts, *children in comments:
+        sanitized.append([
+            no_tags(name or "[deleted]"),
+            for_attribute(safe_url(link)),
+            for_attribute(anchor),
+            sanitize_html(text),
+            int(ts),
+            *[sanitize_comments(c) for c in children]])
+    return sanitized
 
 def parse_hn_comment(item):
     # Deleted comments have no author or text, but can still have replies.
-    return [html.escape(item["author"] or "[deleted]", quote=True),
+    return [item["author"] or "[deleted]",
             "https://news.ycombinator.com/item?id=%s" % item["id"],
             "hn-%s" % item["id"],
-            sanitize_hn_text(item["text"] or "[deleted]"),
+            item["text"] or "[deleted]",
             item["created_at_i"],
             [parse_hn_comment(child) for child in item["children"]]]
 
@@ -282,9 +359,18 @@ class HTMLToTextConverter(HTMLParser):
             self.text += " "
 
 def strip_tags(untrusted_html):
+    """Returns html: the text of the input, escaped, with urls linked."""
     converter = HTMLToTextConverter()
     converter.feed(untrusted_html)
-    return converter.text.strip()
+    converter.close()
+
+    # Splitting on a group means the odd entries are the urls.
+    parts = re.split(r"(https://[^\s,!;:<>\"]*[^\s.,!;:<>\"])",
+                     converter.text.strip())
+    return "".join(
+        '<a href="%s">%s</a>' % (html.escape(part), html.escape(part))
+        if i % 2 else html.escape(part)
+        for i, part in enumerate(parts))
 
 def m_style_service(token, host):
     if not re.match('^[0-9]+$', token):
@@ -389,7 +475,8 @@ def cacher(cache_only, fn, service, arg):
 
     mc = Client('127.0.0.1:11211')
 
-    key = "%s/%s" % (service, arg)
+    # Bump the version when changing sanitization, to drop old entries.
+    key = "v2/%s/%s" % (service, arg)
     value = mc.get(key)
     t = 0
     fn_value = []
@@ -430,6 +517,7 @@ def cacher(cache_only, fn, service, arg):
                 outf.write(json.dumps(fn_value))
                 outf.write("\n")
 
+    fn_value = sanitize_comments(fn_value)
     mc.set(key, json.dumps([time.time(), fn_value]))
 
     return fn_value
@@ -505,7 +593,7 @@ def start(environ, start_response):
         service_fn = SERVICE_FNS.get(service, None)
 
         if path_initial == "json-comments-nocache":
-            return json.dumps(service_fn(token))
+            return json.dumps(sanitize_comments(service_fn(token)))
 
         cache_only = {"json-comments": False,
                       "json-comments-validator": False,
