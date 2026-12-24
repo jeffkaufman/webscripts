@@ -149,7 +149,7 @@ class Configuration:
 
     # Whether people can comment directly on the blog, via blog_comments.py.
     # Off until that's set up on the server.
-    self.native_comments = False
+    self.native_comments = True
 
   def full_url(self, leaf):
     return os.path.join(self.site_url, leaf)
