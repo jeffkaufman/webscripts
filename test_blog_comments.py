@@ -82,7 +82,8 @@ class Person:
     def moderate(self, action, uid=None, comment=None):
         """Pass uid to pick any published comment of theirs."""
         comment = comment or [
-            c["id"] for c in public() if c["uid"] == uid][0]
+            c["id"] for c in bc.read_comments("a-post").values()
+            if c["uid"] == uid][0]
         return self.request(
             "POST", "/moderate", urllib.parse.urlencode({
                 "post": "a-post", "id": comment, "action": action}).encode(),
@@ -326,8 +327,7 @@ class BlogCommentsTest(unittest.TestCase):
         self.assertEqual(recent().count("(hidden: banned)"), 2)
 
     def test_admin_pages_link_to_posts(self):
-        self.approved("Alice")
-        self.admin.moderate("ban", public()[0]["uid"])
+        self.admin.moderate("ban", self.approved("Alice").uid)
         Person("Eve").post("rude")
         for path in ["/review", "/banned"]:
             page = self.admin.request("GET", path).body.decode()
@@ -514,14 +514,72 @@ class BlogCommentsTest(unittest.TestCase):
         self.assertEqual(public()[-1]["html"], "<p>fixed</p>")
         self.assertEqual(self.mail, [])
 
+    def test_first_name_only(self):
+        def me(who, query="?post=a-post"):
+            return json.loads(who.request(
+                "GET", "/comments/me" + query).body)
+
+        def names():
+            return [c["name"] for c in public()]
+        bob = self.approved("Bob")
+        alice = Person("Alice Van Zandt", "a@example.com")
+        self.assertFalse(me(alice)["first_name_only"])
+        first = alice.post("one", first_name_only=True, parent={
+            "service": "jt", "id": public()[0]["id"]})["id"]
+        self.assertEqual(me(alice)["held"]["name"], "Alice")
+        self.assertIn(b"Alice Van Zandt", self.admin.request(
+            "GET", "/review").body)
+        self.mail.clear()
+        self.admin.review("keep", alice.uid)
+        self.assertEqual(names(), ["Bob", "Alice"])
+        self.assertEqual([m["To"] for m in self.mail], ["bob@example.com"])
+        self.assertIn("Alice replied", self.mail[0]["Subject"])
+        for private in ["Van", "Zandt"]:
+            self.assertNotIn(private, self.mail[0].as_string())
+            self.assertNotIn(private, json.dumps(public()))
+
+        # Remembered, but each comment keeps what it was posted with.
+        self.assertTrue(me(alice)["first_name_only"])
+        second = alice.post("two", first_name_only=False)["id"]
+        self.assertFalse(me(alice)["first_name_only"])
+        self.assertEqual(names(), ["Bob", "Alice", "Alice Van Zandt"])
+
+        self.mail.clear()
+
+        def edit(i, text, **kwargs):
+            self.assertEqual(alice.api(
+                "edit", slug="a-post", id=i, text=text, **kwargs), {})
+        edit(second, "two", first_name_only=True)
+        self.assertEqual(names(), ["Bob", "Alice", "Alice"])
+        self.assertFalse(public()[2]["edited"])
+        self.assertEqual(self.mail, [])
+        self.assertTrue(me(alice)["first_name_only"])
+        edit(first, "one", first_name_only=False)
+        self.assertEqual(names(), ["Bob", "Alice Van Zandt", "Alice"])
+        # Editing without changing it doesn't change what's remembered.
+        edit(second, "2", first_name_only=True)
+        self.assertFalse(me(alice)["first_name_only"])
+        edit(second, "3")
+        self.assertEqual(names(), ["Bob", "Alice Van Zandt", "Alice"])
+
+        self.assertEqual(me(alice)["mine"], [first, second])
+        for query in ["", "?post=nope", "?post=../users/x"]:
+            self.assertEqual(me(alice, query)["mine"], [])
+        for who in [alice, bob]:
+            self.assertNotIn(who.uid, json.dumps(public()))
+        self.jeff.post("hi", first_name_only=True)
+        self.assertEqual((public()[-1]["name"], public()[-1]["author"]),
+                         ("Jeff", True))
+
     def test_deleting(self):
         alice, bob = self.approved("Alice"), self.approved("Bob")
         parent = public()[0]["id"]
         reply = bob.post("re", parent={"service": "jt", "id": parent})["id"]
         self.assertEqual(alice.api("delete", slug="a-post", id=parent), {})
         blanked = public()[0]
-        self.assertEqual((blanked["name"], blanked["html"], blanked["uid"]),
-                         ("[deleted]", "", ""))
+        self.assertEqual(
+            (blanked["name"], blanked["html"], blanked["deleted"]),
+            ("[deleted]", "", True))
         self.admin.moderate("delete", comment=reply)
         self.assertEqual([(c["id"], c["html"]) for c in public()][-1],
                          (reply, ""))

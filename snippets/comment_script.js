@@ -473,18 +473,19 @@ function comment_actions(anchor, service) {
     return "";
   }
   var comment = service == native_service ? native_comments[anchor] : null;
-  if (comment && !comment.uid && !writing_reply_to(anchor)) {
+  if (comment && comment.deleted && !writing_reply_to(anchor)) {
     return "";  // deleted, so don't invite new replies
   }
   var actions = ["reply"];
-  if (comment && comment.uid && comment.uid == me.uid) {
+  var mine = comment && (me.mine || []).indexOf(comment.id) != -1;
+  if (mine && !comment.deleted) {
     actions.push("edit", "delete");
   }
   var h = actions.map(function(action) {
     return " <a href='#' class=commentaction data-action=" + action + ">" +
       action + "</a>";
   }).join("");
-  if (comment && comment.uid && me.admin && comment.uid != me.uid) {
+  if (comment && !comment.deleted && me.admin && !mine) {
     h += " <a class=commentaction href='" + escape_html(
       me.admin + "/moderate?post=" + encodeURIComponent(native_slug) +
       "&id=" + comment.id) + "'>moderate</a>";
@@ -529,7 +530,7 @@ function drop_deleted(comments) {
     comment[5] = drop_deleted(comment[5]);
     var native_comment = comment[6] == native_service &&
         native_comments[comment[2]];
-    return !native_comment || native_comment.uid || comment[5].length ||
+    return !native_comment || !native_comment.deleted || comment[5].length ||
       writing_reply_to(comment[2]) ||
       (me.held && me.held.parent &&
        me.held.parent.service == native_service &&
@@ -573,7 +574,7 @@ function pull_me(callback) {
     callback();  // not logged in, so don't bother the server
     return;
   }
-  fetch("/comments/me")
+  fetch("/comments/me?post=" + encodeURIComponent(native_slug))
     .then(function(response) { return response.json(); })
     .catch(function() { return {}; })
     .then(function(response) {
@@ -640,8 +641,25 @@ function make_element(tag, properties, children) {
   return element;
 }
 
+// Lets people choose whether to show their full name.  We always show what
+// that will look like, since the first word might not be what they expect.
+function make_name_choice(checked) {
+  var first = me.name ? me.name.split(" ")[0] : "";
+  var name = make_element("span");
+  function update() {
+    name.textContent = checkbox.checked ? first : me.name;
+  }
+  var checkbox = make_element("input", {
+    type: "checkbox", checked: !!checked && first != me.name,
+    onchange: update});
+  update();
+  return {checkbox: checkbox, name: name, row: make_element(
+    "div", {hidden: first == me.name}, [make_element("label", {}, [
+      checkbox, " only show my first name"])])};
+}
+
 // parent is null, or {service, id, anchor, name, service_name, link}
-// draft is null, or {text, started}
+// draft is null, or {text, started, first_name_only}
 function make_comment_form(parent, draft) {
   var started = draft ? draft.started : Date.now();
   // The server only holds one comment per person.  While that's waiting don't
@@ -652,6 +670,9 @@ function make_comment_form(parent, draft) {
     rows: 6, maxLength: 10000, value: draft ? draft.text : ""});
   text.setAttribute("aria-label", parent ? "Reply" : "Comment");
   var notify = make_element("input", {type: "checkbox", checked: me.notify});
+  var name_choice = make_name_choice(
+    draft && draft.first_name_only !== undefined ?
+      draft.first_name_only : me.first_name_only);
   // Hidden from people; bots fill it in.
   var website = make_element("input", {
     name: "website", tabIndex: -1, autocomplete: "off"});
@@ -677,7 +698,9 @@ function make_comment_form(parent, draft) {
   if (can_write) {
     parts.push(
       text, trap,
-      make_element("div", {}, ["Posting as " + me.name + " ", log_out_link]),
+      make_element("div", {}, ["Posting as ", name_choice.name, " ",
+                                log_out_link]),
+      name_choice.row,
       make_element("div", {}, [make_element("label", {}, [
         notify, " email me about replies"])]));
     if (me.held) {
@@ -711,7 +734,8 @@ function make_comment_form(parent, draft) {
 
   function remember() {
     save_draft(parent, text.value.trim() ? {
-      parent: parent, text: text.value, started: started} : null);
+      parent: parent, text: text.value, started: started,
+      first_name_only: name_choice.checkbox.checked} : null);
   }
 
   var element = make_element("form", {
@@ -730,6 +754,7 @@ function make_comment_form(parent, draft) {
         parent: parent && {service: parent.service, id: parent.id},
         text: text.value,
         notify: notify.checked,
+        first_name_only: name_choice.checkbox.checked,
         website: website.value,
         seconds: (Date.now() - started) / 1000
       }, function(response) {
@@ -762,7 +787,8 @@ function make_comment_form(parent, draft) {
       return false;
     }}, parts);
 
-  return {element: element, text: text, parent: parent, started: started};
+  return {element: element, text: text, parent: parent, started: started,
+          name_choice: name_choice};
 }
 
 // The server makes comments' html from plain text; this gets the text back.
@@ -789,6 +815,8 @@ function make_edit_form(anchor) {
   var text = make_element("textarea", {
     rows: 6, maxLength: 10000, value: native_comment_text(comment)});
   text.setAttribute("aria-label", "Edit comment");
+  var name_choice = make_name_choice(
+    comment.name != me.name && comment.name == me.name.split(" ")[0]);
   var submit = make_element("button", {textContent: "Save"});
   var message = make_element("p", {className: "commentmessage"});
   message.setAttribute("role", "status");
@@ -804,7 +832,8 @@ function make_edit_form(anchor) {
       submit.disabled = true;
       message.textContent = "Saving...";
       comments_api("edit", {
-        slug: native_slug, id: comment.id, text: text.value
+        slug: native_slug, id: comment.id, text: text.value,
+        first_name_only: name_choice.checkbox.checked
       }, function(response) {
         submit.disabled = false;
         message.textContent = response.error || "";
@@ -814,7 +843,8 @@ function make_edit_form(anchor) {
       });
       return false;
     }}, [
-      text, submit, " ",
+      text, make_element("div", {}, ["Shown as ", name_choice.name]),
+      name_choice.row, submit, " ",
       make_element("button", {
         type: "button", textContent: "Cancel", onclick: close}),
       message]);
@@ -826,7 +856,10 @@ function make_edit_form(anchor) {
 function remake_comment_forms() {
   function remake(form) {
     return make_comment_form(form.parent, {
-      text: form.text.value, started: form.started});
+      text: form.text.value, started: form.started,
+      // Without anything written, start from their usual choice.
+      first_name_only: form.text.value.trim() ?
+        form.name_choice.checkbox.checked : undefined});
   }
   top_form = top_form ? remake(top_form) :
     make_comment_form(null, load_drafts()[""]);

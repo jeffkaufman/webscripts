@@ -245,8 +245,17 @@ def excerpt(text, length=200):
     return text if len(text) <= length else text[:length].rstrip() + "..."
 
 
+def shown_name(comment):
+    """What everyone but the admin sees."""
+    if comment.get("first_name_only"):
+        return comment["name"].split()[0]
+    return comment["name"]
+
+
 def regenerate(slug):
-    """Rebuild the public json for a post.  Never include emails here."""
+    """Rebuild the public json for a post.  Never include emails here, or full
+    names for people who only want to show their first, or anything that says
+    which comments are by the same person."""
     comments = read_comments(slug)
     for uid in {comment["uid"] for comment in comments.values()}:
         user = load_user(uid)
@@ -268,8 +277,8 @@ def regenerate(slug):
                 k: v for k, v in parent.items() if k != "excerpt"},
             "ts": comment["ts"],
             "edited": not deleted and comment.get("edited", False),
-            "uid": "" if deleted else comment["uid"],
-            "name": "[deleted]" if deleted else comment["name"],
+            "deleted": deleted,
+            "name": "[deleted]" if deleted else shown_name(comment),
             "author": not deleted and comment["name"] == config["admin_name"],
             "html": "" if deleted else text_to_html(comment["text"])})
     write_json(state_path("public", slug + ".json"), out, mode=0o644)
@@ -391,12 +400,12 @@ def notify(config, slug, comment, admin_knows=False):
     unsubscribe_all = unsubscribe_url(config, recipient["id"])
     send_mail(
         config, recipient["email"],
-        "%s replied to your comment on %s" % (comment["name"], title),
+        "%s replied to your comment on %s" % (shown_name(comment), title),
         "%s replied to your comment on \"%s\":\n\n%s\n\n"
         "To see it or reply: %s\n\n-- \n"
         "To stop getting replies for this comment: %s\n\n"
         "To stop getting replies for all comments: %s\n" % (
-            comment["name"], title, quoted, link, unsubscribe_one,
+            shown_name(comment), title, quoted, link, unsubscribe_one,
             unsubscribe_all),
         unsubscribe=unsubscribe_all)
 
@@ -752,6 +761,8 @@ def handle_me(request):
     if not user:
         return json_response({})
     held = read_json(state_path("held", user["id"] + ".json"))
+    slug = request.query.get("post", "")
+    comments = read_comments(slug) if SLUG_RE.match(slug) else {}
     return json_response({
         "uid": user["id"],
         "name": user["name"],
@@ -759,9 +770,12 @@ def handle_me(request):
         "admin": is_admin(request.config, user) and (
             request.config["admin_site"]),
         "notify": user["notify"],
+        "first_name_only": user.get("first_name_only", False),
+        # Which comments on this post are theirs.
+        "mine": [c["id"] for c in comments.values() if c["uid"] == user["id"]],
         "approved": user["status"] == "approved",
         "held": held and {"slug": held["slug"],
-                          "name": held["name"],
+                          "name": shown_name(held),
                           "ts": held["ts"],
                           "parent": held["parent"] and {
                               "service": held["parent"]["service"],
@@ -824,7 +838,8 @@ def handle_post(request):
 
     comment = {"id": secrets.token_hex(6), "uid": uid,
                "name": name, "ts": int(time.time()), "parent": parent,
-               "text": text}
+               "text": text,
+               "first_name_only": bool(data.get("first_name_only"))}
 
     with lock():
         user = load_user(uid)
@@ -840,6 +855,7 @@ def handle_post(request):
                             "right now; please try again in a few days.",
                             "503 Service Unavailable")
         user["notify"] = bool(data.get("notify"))
+        user["first_name_only"] = comment["first_name_only"]
         if not admin and not under_daily_limit(
                 user, "posted", MAX_POSTS_PER_DAY):
             raise UserError("That's a lot of comments for one day; please "
@@ -880,18 +896,26 @@ def handle_edit(request):
             raise UserError("No such comment.")
         if comment["uid"] != uid:
             raise UserError("Not allowed.", "403 Forbidden")
-        if text_to_html(text) == text_to_html(comment["text"]):
+        was_first = comment.get("first_name_only", False)
+        first = bool(data.get("first_name_only", was_first))
+        new_text = text_to_html(text) != text_to_html(comment["text"])
+        if first == was_first and not new_text:
             return json_response({})
         admin = is_admin(config, user)
         if not admin and not under_daily_limit(
                 user, "edited", MAX_EDITS_PER_DAY):
             raise UserError("That's a lot of edits for one day; please "
                             "come back tomorrow.", "429 Too Many Requests")
-        comment["text"] = text
-        comment["edited"] = True
+        if first != was_first:
+            comment["first_name_only"] = first
+            user["first_name_only"] = first
+            save_user(user)
+        if new_text:
+            comment["text"] = text
+            comment["edited"] = True
         write_comments(slug, comments)
         regenerate(slug)
-    if not admin:
+    if new_text and not admin:
         # Otherwise something harmless could quietly turn into spam.
         send_mail(
             config, config["admin_email"],
